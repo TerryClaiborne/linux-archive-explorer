@@ -921,7 +921,7 @@ updates={
  'paths': {'root':root,'data':data,'jobs':jobs,'staging':staging,'uploads':uploads,'archives':archives,'rollback':rollback,'logs':logs,'recovery':recovery},
  'system': {'archive_helper':archive_helper,'restore_helper':restore_helper,'use_sudo':'true','deployment':deployment,'trusted_proxies':proxies,'web_group':'www-data'},
  'logging': {'max_bytes':'5242880','backups':'2','rotate_daily':'true','compress':'false'},
- 'limits': {'upload_max_bytes':cp.get('limits','upload_max_bytes',fallback='268435456'),'upload_chunk_bytes':cp.get('limits','upload_chunk_bytes',fallback='8388608')},
+ 'limits': {'upload_chunk_bytes':cp.get('limits','upload_chunk_bytes',fallback='8388608')},
  'updates': {'version_url':cp.get('updates','version_url',fallback='') or 'https://raw.githubusercontent.com/TerryClaiborne/linux-archive-explorer/main/VERSION','release_url':cp.get('updates','release_url',fallback='') or 'https://github.com/TerryClaiborne/linux-archive-explorer'},
 }
 # Updating README or another unchanged file must not rewrite private config.ini.
@@ -938,6 +938,10 @@ for section,values in updates.items():
 if not cp.has_section('auth'):cp.add_section('auth');changed=True
 for key in ('username','password_hash'):
     if cp.remove_option('auth',key):changed=True
+# v1.0.2: retire the former fixed upload-size ceiling. Upload/archive/restore
+# admission is now based on safe available disk capacity instead.
+if cp.has_section('limits') and cp.remove_option('limits','upload_max_bytes'):
+    changed=True
 if not cp.has_option('auth','auth_bypass') or normalized(cp.get('auth','auth_bypass')).lower()!='false':
     cp.set('auth','auth_bypass','false');changed=True
 if not changed:
@@ -976,8 +980,10 @@ try:
                     newline = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
                     line=f'{m.group(1)}{m.group(2)} {m.group(3)} {new_value}{newline}'
             else:
-                # Strip retired auth secrets only; don't strip custom keys.
+                # Strip explicitly retired application keys only; preserve all
+                # unrelated administrator/custom settings.
                 if section=='auth' and key in ('username','password_hash'):continue
+                if section=='limits' and key=='upload_max_bytes':continue
         result.append(line)
     add_missing(section)
     for sec in cp.sections():

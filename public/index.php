@@ -5,7 +5,7 @@ lae_security_headers();
 lae_require_auth(false);
 $cfg = lae_config();
 $csrf = lae_csrf_token();
-$defaultArchive = is_dir('/var/backups') ? '/var/backups' : (string)$cfg['paths']['archives'];
+$defaultArchive = (string)$cfg['paths']['archives'];
 $update = lae_update_info();
 $currentUser = lae_current_user() ?? ['username'=>'', 'role'=>'user'];
 $isAdmin = ($currentUser['role'] ?? 'user') === 'admin';

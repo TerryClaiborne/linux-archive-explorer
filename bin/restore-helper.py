@@ -327,10 +327,8 @@ def action_inspect(req: dict[str, Any]) -> dict[str, Any]:
     new_roots = len(selected) - existing
     estimated = int(manifest.get("estimated_source_bytes") or 0)
     existing_bytes, existing_complete = _existing_apparent_bytes(selected)
-    # Do not let a single new Restore generate an unbounded rollback package
-    # on a small SD card. Existing protected packages remain untouched.
-    if existing_complete and existing_bytes > 256 * 1024 * 1024:
-        raise ValueError("This restore would require a safety backup larger than the 256 MiB storage limit. No files were changed.")
+    # Restore admission is capacity-based. The checks below reserve space for
+    # the worst-case safety snapshot, incoming growth, and filesystem reserve.
     free_root = disk_free("/")
     free_rollback = disk_free(ROLLBACK)
     reserve = max(512 * 1024 * 1024, int(shutil.disk_usage("/").total * 0.10))
@@ -427,10 +425,13 @@ def _spawn_safe_worker(job_id: str, mode: str) -> None:
     os.makedirs(run_dir, mode=0o700, exist_ok=False)
     src_self = str(Path(__file__).resolve())
     src_common = str(HERE / "common.py")
+    src_version = str(Path(config_path()).resolve().parent / "VERSION")
     dst_self = os.path.join(run_dir, "restore-helper.py")
     dst_common = os.path.join(run_dir, "common.py")
+    dst_version = os.path.join(run_base, "VERSION")
     shutil.copy2(src_self, dst_self); shutil.copy2(src_common, dst_common)
-    os.chmod(dst_self, 0o700); os.chmod(dst_common, 0o600)
+    shutil.copy2(src_version, dst_version)
+    os.chmod(dst_self, 0o700); os.chmod(dst_common, 0o600); os.chmod(dst_version, 0o600)
     subprocess.Popen(
         ["/usr/bin/python3", dst_self, "--worker", mode, job_id, run_dir],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -760,7 +761,6 @@ def run_restore_job(job_id: str) -> None:
 HISTORY_NAME_RE = re.compile(r"^restore-[0-9]{8}-[0-9]{6}-[a-f0-9]{32}$")
 RESTORE_RETENTION_DAYS = 7
 RESTORE_RETENTION_MAX_COUNT = 2
-RESTORE_RETENTION_BYTES = 256 * 1024 * 1024
 
 
 def _owned_bundle(job: dict[str, Any]) -> str:
@@ -864,8 +864,7 @@ def _verify_rollback_bundle(bundle: str) -> None:
 
 def action_history(_: dict[str, Any]) -> dict[str, Any]:
     return {"history": _history_entries(), "retention_days": RESTORE_RETENTION_DAYS,
-            "retention_count": RESTORE_RETENTION_MAX_COUNT,
-            "retention_bytes": RESTORE_RETENTION_BYTES}
+            "retention_count": RESTORE_RETENTION_MAX_COUNT}
 
 
 def action_history_verify(req: dict[str, Any]) -> dict[str, Any]:
@@ -933,19 +932,17 @@ def prune_restore_history(*, reset: bool = False) -> dict[str, Any]:
     now = int(time.time())
     entries = _history_entries()
     kept = 0
-    kept_bytes = 0
     removed = 0
     for entry in entries:
         if entry["protected"] or not entry["usable"] or entry["status"] != "completed":
             continue
         age = now - entry["created_at"]
-        # Keep the latest completed restore for at least 24 hours, even if it
-        # exceeds the soft quota. Older unprotected packages are quota-bound.
+        # Retain by age/count only. A valid large rollback package is not
+        # deleted merely because of its byte size.
         retain = (not reset and age < RESTORE_RETENTION_DAYS * 86400 and
-                  kept < RESTORE_RETENTION_MAX_COUNT and
-                  (kept_bytes + entry["size_bytes"] <= RESTORE_RETENTION_BYTES or kept == 0))
+                  kept < RESTORE_RETENTION_MAX_COUNT)
         if retain:
-            kept += 1; kept_bytes += entry["size_bytes"]
+            kept += 1
             continue
         try:
             job = load_job(entry["id"])
@@ -959,7 +956,7 @@ def prune_restore_history(*, reset: bool = False) -> dict[str, Any]:
             removed += 1
         except (OSError, ValueError):
             continue
-    return {"pruned": removed, "retained_bytes": kept_bytes}
+    return {"pruned": removed, "retained_count": kept}
 
 
 def action_queue_rollback(req: dict[str, Any]) -> dict[str, Any]:

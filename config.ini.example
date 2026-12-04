@@ -36,7 +36,6 @@ rotate_daily = true
 compress = false
 
 [limits]
-upload_max_bytes = 268435456
 upload_chunk_bytes = 8388608
 
 [updates]

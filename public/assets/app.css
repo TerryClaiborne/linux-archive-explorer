@@ -261,3 +261,8 @@ html[data-theme="dark"] .transferlist.transfer-drop-target{outline-color:#73baff
 .transferitem.transfer-protected{cursor:not-allowed;opacity:.60}
 
 .transfer-drop.transfer-readonly{opacity:.60;cursor:not-allowed;pointer-events:none}
+
+/* Keep the active Linux destination folder icon readable in Dark mode. */
+html[data-theme="dark"] #chooseLinux svg{
+  stroke:#e5edf5;
+}

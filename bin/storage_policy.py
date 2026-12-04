@@ -17,10 +17,8 @@ from typing import Any
 
 MiB = 1024 * 1024
 MIN_FREE_BYTES = 512 * MiB
-TEMP_LIMIT_BYTES = 256 * MiB        # staging and uploads, separately
 TRASH_LIMIT_BYTES = 64 * MiB
 EDITS_LIMIT_BYTES = 16 * MiB
-RESTORE_SOFT_LIMIT_BYTES = 256 * MiB
 TRASH_RETENTION_SECONDS = 12 * 3600
 EDITS_RETENTION_SECONDS = 24 * 3600
 TRASH_MAX_BUNDLES = 1
@@ -227,9 +225,7 @@ def storage_report(root: str) -> dict[str, Any]:
     return {'disk_total': usage.total, 'disk_free': usage.free,
             'required_reserve': reserve_bytes(usage.total),
             'sizes': sizes,
-            'limits': {'staging_bytes': TEMP_LIMIT_BYTES, 'uploads_bytes': TEMP_LIMIT_BYTES,
-                       'trash_bytes': TRASH_LIMIT_BYTES, 'edits_bytes': EDITS_LIMIT_BYTES,
-                       'restore_soft_bytes': RESTORE_SOFT_LIMIT_BYTES,
+            'limits': {'trash_bytes': TRASH_LIMIT_BYTES, 'edits_bytes': EDITS_LIMIT_BYTES,
                        'installer_recovery_count': INSTALLER_MAX_BACKUPS}}
 
 
@@ -286,8 +282,6 @@ def prune_spool(root: str, jobs: str, *, reset: bool = False, target: str | None
             result['removed'] += 1
             result['freed_bytes'] += st.st_size
         result[f'{name}_remaining_bytes'] = immediate_size(directory)
-        if result[f'{name}_remaining_bytes'] > TEMP_LIMIT_BYTES:
-            result['deferred_bytes'] += result[f'{name}_remaining_bytes'] - TEMP_LIMIT_BYTES
     return result
 
 

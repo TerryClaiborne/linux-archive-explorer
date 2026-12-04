@@ -733,8 +733,11 @@ async function renderLinuxPicker(){
   $('folderPickerPath').textContent=state.folderPickerPath; const list=$('folderPickerList'); list.innerHTML='<div style="padding:18px;color:#718096">Loading…</div>';
   try{
     const data=await api(`api/list.php?path=${encodeURIComponent(state.folderPickerPath)}&dirs=1`); list.innerHTML='';
+    const archivePurpose=state.folderPickerPurpose==='archive-destination';
+    $('useLinuxFolder').disabled=archivePurpose&&data.archive_destination!==true;
     for(const e of data.entries.filter(x=>x.is_dir)){
-      const row=document.createElement('div');row.className='folderitem'+(e.selectable?'':' disabled');row.innerHTML=`<span class="folderglyph">📁</span><span>${escapeHtml(e.name)}</span>`;
+      const allowed=archivePurpose?e.archive_destination===true:(e.browsable!==false&&!e.protected);
+      const row=document.createElement('div');row.className='folderitem'+(allowed?'':' disabled');row.innerHTML=`<span class="folderglyph">📁</span><span>${escapeHtml(e.name)}</span>`;
       if(e.browsable!==false&&!e.protected)row.ondblclick=()=>{state.folderPickerPath=pathJoin(state.folderPickerPath,e.name);renderLinuxPicker();};
       list.appendChild(row);
     }
@@ -919,7 +922,16 @@ async function queueRestore(){
     hideModal('restoreConfirmModal');hideModal('restoreModal');showModal('progressModal');$('progressModalTitle').textContent='Restore Archive';$('progressTitle').textContent='Preparing restore…';$('progressMessage').textContent='Creating the protected restore job.';$('stageFill').style.width='5%';
     const data=await api('api/restore.php',{method:'POST',body:JSON.stringify({action:'queue',plan_id:state.restorePlan.plan_id,confirmed:true,confirmation_text:(state.restorePlan.critical||state.restorePlan.cross_machine)?'RESTORE':''})});
     const job=await watchJob(data.job_id,j=>applyProgress(j,'Restoring'));
-    hideModal('progressModal');state.lastRestoreJob=job;await discardRestoreUpload();await refreshAfterLinuxMutation({containers:[state.currentPath],tree:true});showRestoreResult(job);
+    hideModal('progressModal');
+    state.lastRestoreJob=job;
+    await discardRestoreUpload();
+    await refreshAfterLinuxMutation({containers:[state.currentPath],tree:true});
+    if(job.status==='completed'){
+      state.selected.clear();
+      state.selectionAnchor=null;
+      refreshSelectionState();
+    }
+    showRestoreResult(job);
   }catch(err){hideModal('progressModal');toast(err.message,8000);}
 }
 function showRestoreResult(job){
@@ -942,7 +954,7 @@ async function refreshRestoreHistory(){
   try{
     const data=await api('api/restore.php',{method:'POST',body:JSON.stringify({action:'history'})});
     area.innerHTML='';
-    $('restoreHistoryPolicy').textContent=`Automatic cleanup: up to ${data.retention_count} unprotected backups for up to ${data.retention_days} days, with a ${formatBytes(data.retention_bytes)} soft limit. Failed and protected backups are never automatically deleted.`;
+    $('restoreHistoryPolicy').textContent=`Automatic cleanup: up to ${data.retention_count} unprotected backups for up to ${data.retention_days} days. Failed and protected backups are never automatically deleted.`;
     if(!data.history.length){area.textContent='No retained Restore safety backups.';return;}
     for(const h of data.history){
       const row=document.createElement('div');row.className='restore-history-item';

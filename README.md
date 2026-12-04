@@ -342,7 +342,6 @@ The real `config.ini` is not a public or GitHub file. The repository includes a 
 | `logging` | `backups` | `2` | Old log copies |
 | `logging` | `rotate_daily` | `true` | Daily rotation |
 | `logging` | `compress` | `false` | Keep rotations uncompressed |
-| `limits` | `upload_max_bytes` | `268435456` | Maximum temporary upload size in bytes |
 | `limits` | `upload_chunk_bytes` | `8388608` | Upload chunk size in bytes |
 | `updates` | `version_url` | Project `VERSION` URL | Published-version check |
 | `updates` | `release_url` | Project GitHub URL | Repository link in the interface |

@@ -29,7 +29,7 @@ from common import (  # noqa: E402
     sha256_file, under, validate_abs, validate_member_name, write_log,
 )
 
-from storage_policy import (TEMP_LIMIT_BYTES, TRASH_LIMIT_BYTES, EDITS_LIMIT_BYTES, RESTORE_SOFT_LIMIT_BYTES,
+from storage_policy import (TRASH_LIMIT_BYTES, EDITS_LIMIT_BYTES,
                             immediate_size, require_space, content_size, prune_safety_bundles, prune_installer, prune_spool, prune_finished_jobs)
 
 VERSION = str(CFG.get("version", "0.0.0"))
@@ -103,6 +103,13 @@ def action_list_dir(req: dict[str, Any]) -> dict[str, Any]:
         pseudo = is_pseudo(display_path) or is_pseudo(real_entry)
         internal = is_internal_runtime(display_path) or is_internal_runtime(real_entry)
         user, group = owner_names(st)
+        archive_destination = bool(
+            is_dir
+            and not pseudo
+            and not under(real_entry, STAGING)
+            and not under(real_entry, JOBS)
+            and not under(real_entry, UPLOADS)
+        )
         entries.append({
             "name": ent.name,
             "is_dir": is_dir,
@@ -114,13 +121,25 @@ def action_list_dir(req: dict[str, Any]) -> dict[str, Any]:
             "owner": user,
             "group": group,
             "selectable": selectable_path(display_path) and not pseudo and not internal,
+            "archive_destination": archive_destination,
             "browsable": is_dir,
             # protected means virtual/non-mutable, not non-browsable. Managed
             # LAE workspaces are browseable; their root folders stay non-selectable.
             "protected": pseudo,
             "managed": internal,
         })
-    return {"path": requested, "real_path": real, "entries": entries}
+    current_archive_destination = bool(
+        not is_pseudo(real)
+        and not under(real, STAGING)
+        and not under(real, JOBS)
+        and not under(real, UPLOADS)
+    )
+    return {
+        "path": requested,
+        "real_path": real,
+        "archive_destination": current_archive_destination,
+        "entries": entries,
+    }
 
 
 
@@ -486,8 +505,6 @@ def action_queue_archive(req: dict[str, Any]) -> dict[str, Any]:
     # Staging must have enough room for a pessimistic uncompressed result plus margin.
     free = disk_free(STAGING)
     required = min(total + 64 * 1024 * 1024, total * 2 + 64 * 1024 * 1024) if total else 64 * 1024 * 1024
-    if required + immediate_size(STAGING) > TEMP_LIMIT_BYTES:
-        raise ValueError("Archive would exceed the 256 MiB temporary staging limit. Choose a smaller archive selection.")
     require_space(STAGING, required, "archive staging")
     if free < required:
         raise ValueError(f"not enough free space in archive staging (need about {required} bytes, have {free})")

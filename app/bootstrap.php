@@ -40,7 +40,7 @@ function lae_config(): array
                 'system' => ['archive_helper' => $root.'/bin/archive-helper.py', 'restore_helper' => $root.'/bin/restore-helper.py', 'use_sudo' => false, 'deployment' => 'lan', 'trusted_proxies' => ''],
                 'logging' => ['max_bytes' => 5242880, 'backups' => 2],
                 'updates' => ['version_url' => '', 'release_url' => ''],
-                'limits' => ['upload_max_bytes' => 268435456, 'upload_chunk_bytes' => 8388608],
+                'limits' => ['upload_chunk_bytes' => 8388608],
             ];
             return $cfg;
         }
@@ -62,7 +62,7 @@ function lae_config(): array
     ];
     $cfg['logging'] = ($cfg['logging'] ?? []) + ['max_bytes' => 5242880, 'backups' => 2];
     $cfg['updates'] = ($cfg['updates'] ?? []) + ['version_url' => '', 'release_url' => ''];
-    $cfg['limits'] = ($cfg['limits'] ?? []) + ['upload_max_bytes' => 268435456, 'upload_chunk_bytes' => 8388608];
+    $cfg['limits'] = ($cfg['limits'] ?? []) + ['upload_chunk_bytes' => 8388608];
     return $cfg;
 }
 
@@ -424,9 +424,8 @@ function lae_free_space_reserve(int $total): int
 
 function lae_check_upload_space(string $dir, int $size): void
 {
-    $limit = 256 * 1024 * 1024;
-    if ($size < 0 || $size > $limit) {
-        throw new RuntimeException('The temporary upload limit is 256 MiB. Choose a smaller file.');
+    if ($size < 0) {
+        throw new RuntimeException('Invalid upload size.');
     }
     $used = 0;
     foreach (new DirectoryIterator($dir) as $entry) {
@@ -434,18 +433,18 @@ function lae_check_upload_space(string $dir, int $size): void
         if ($entry->isFile() && str_ends_with($entry->getFilename(), '.json')) {
             $meta = json_decode((string)@file_get_contents($entry->getPathname()), true);
             if (is_array($meta) && isset($meta['size']) && is_numeric($meta['size'])) {
-                $used += max(0, (int)$meta['size']);
+                $declared = max(0, (int)$meta['size']);
+                $received = isset($meta['received']) && is_numeric($meta['received'])
+                    ? max(0, (int)$meta['received']) : 0;
+                $used += max(0, $declared - $received);
             }
         }
-    }
-    if ($used + $size > $limit) {
-        throw new RuntimeException('Temporary uploads would exceed the 256 MiB storage limit. Finish or cancel previous uploads.');
     }
     $total = @disk_total_space($dir);
     $free = @disk_free_space($dir);
     if ($total === false || $free === false) throw new RuntimeException('Unable to check available disk space.');
     $reserve = lae_free_space_reserve((int)$total);
-    if ($free < $size + $reserve) {
-        throw new RuntimeException('Not enough safe free disk space for this upload.');
+    if ($free < $used + $size + $reserve) {
+        throw new RuntimeException('Not enough safe free disk space for this upload and other reserved uploads.');
     }
 }
