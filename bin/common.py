@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import configparser
 import datetime as dt
+import ctypes
+import errno
 import fcntl
 import grp
 import hashlib
 import json
 import os
+import sys
 import platform
 import re
 import shutil
@@ -177,7 +180,9 @@ def emit(data: dict[str, Any], code: int = 0) -> None:
 
 
 def read_request(max_bytes: int = 2 * 1024 * 1024) -> dict[str, Any]:
-    raw = os.read(0, max_bytes + 1)
+    # A pipe read is not guaranteed to return the complete JSON request.
+    # The PHP caller closes stdin after writing; read to EOF or the hard cap.
+    raw = sys.stdin.buffer.read(max_bytes + 1)
     if len(raw) > max_bytes:
         raise ValueError("request is too large")
     if not raw:
@@ -198,15 +203,22 @@ def validate_abs(path: Any) -> str:
         raise ValueError("path must be absolute")
     if ".." in path.split("/"):
         raise ValueError("parent path components are not allowed")
-    clean = os.path.normpath(path)
+    clean = linux_normpath(path)
     if not clean.startswith("/"):
         raise ValueError("invalid absolute path")
     return clean
 
 
+def linux_normpath(path: str) -> str:
+    # Linux treats repeated leading slashes as a single slash. Python's
+    # POSIX normpath deliberately preserves exactly two, which must not create
+    # a second spelling of a protected absolute path in our policy checks.
+    return os.path.normpath('/' + path.lstrip('/') if path.startswith('/') else path)
+
+
 def under(path: str, prefix: str) -> bool:
-    p = os.path.normpath(path)
-    q = os.path.normpath(prefix)
+    p = linux_normpath(path)
+    q = linux_normpath(prefix)
     return p == q or p.startswith(q.rstrip("/") + "/")
 
 
@@ -419,7 +431,28 @@ def owner_names(st: os.stat_result) -> tuple[str, str]:
     return user, group
 
 
-def fsync_copy(src: str, dst: str, mode: int = 0o640) -> None:
+def _publish_no_replace(src: str, dst: str) -> None:
+    """Atomically publish a verified same-directory temp file without clobbering.
+
+    Linux renameat2 also supports filesystems without hardlinks, when the
+    filesystem implements RENAME_NOREPLACE. Older implementations can use
+    an atomic hardlink instead. Never fall back to overwriting rename.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    rename = getattr(libc, "renameat2", None)
+    if rename is not None:
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        if rename(-100, os.fsencode(src), -100, os.fsencode(dst), 1) == 0:
+            return
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err), dst)
+    os.link(src, dst, follow_symlinks=False)
+    os.unlink(src)
+
+
+def fsync_copy(src: str, dst: str, mode: int = 0o640, *, expected_sha256: str | None = None, no_replace: bool = False) -> None:
     directory = os.path.dirname(dst)
     os.makedirs(directory, exist_ok=True)
     tmp = os.path.join(directory, f".{os.path.basename(dst)}.part-{uuid.uuid4().hex[:8]}")
@@ -429,7 +462,12 @@ def fsync_copy(src: str, dst: str, mode: int = 0o640) -> None:
             outf.flush()
             os.fsync(outf.fileno())
         os.chmod(tmp, mode)
-        os.replace(tmp, dst)
+        if expected_sha256 is not None and sha256_file(tmp) != expected_sha256:
+            raise RuntimeError("Linux destination copy failed SHA-256 verification")
+        if no_replace:
+            _publish_no_replace(tmp, dst)
+        else:
+            os.replace(tmp, dst)
         dirfd = os.open(directory, os.O_RDONLY)
         try:
             os.fsync(dirfd)

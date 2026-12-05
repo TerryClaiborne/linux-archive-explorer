@@ -303,7 +303,7 @@ function lae_job_status(string $id): array
 
 function lae_public_job(array $job): array
 {
-    foreach (['staged_path', 'archive_path', 'selected_paths', 'restore_lock', 'manifest'] as $key) unset($job[$key]);
+    foreach (['staged_path', 'archive_path', 'selected_paths', 'restore_lock', 'manifest', 'creation_preview'] as $key) unset($job[$key]);
     return $job;
 }
 

@@ -19,11 +19,11 @@ from typing import Any, Iterable
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from common import (  # noqa: E402
-    ARCHIVES, CFG, CRITICAL_PREFIXES, JOBS, PRODUCT, ROLLBACK, ROOT, STAGING, UPLOADS, WEB_GID,
+    ARCHIVES, CFG, CRITICAL_PREFIXES, JOBS, LOGS, PRODUCT, PSEUDO_PREFIXES, RECOVERY, ROLLBACK, ROOT, STAGING, UPLOADS, WEB_GID,
     absolute_member, app_error, audit, config_path, disk_free, emit, ensure_runtime_dirs,
     extract_manifest, is_critical, is_internal_runtime, is_pseudo, job_path, list_archive_members, load_job, new_job,
     read_request, save_job, selected_from_manifest, set_job, sha256_file, under, valid_job_id, validate_abs,
-    validate_member_name,
+    validate_member_name, linux_normpath,
 )
 
 VERSION = str(CFG.get("version", "0.0.0"))
@@ -79,11 +79,54 @@ def _zip_is_symlink(info: zipfile.ZipInfo) -> bool:
     return stat.S_ISLNK(_zip_mode(info))
 
 
-def _scan_zip_security(path: str, selected: list[str], limit: int = 5_000_000) -> tuple[int, int, int]:
+def _member_scope(selected: list[str]):
+    """Index declared roots once; preserve common.under's lexical path rules."""
+    roots = {linux_normpath(root) for root in selected}
+    all_absolute = "/" in roots
+
+    def contains(path: str) -> bool:
+        current = linux_normpath(path)
+        if all_absolute and current.startswith("/"):
+            return True
+        while True:
+            if current in roots:
+                return True
+            parent = os.path.dirname(current)
+            if parent == current:
+                return False
+            current = parent
+
+    return contains
+
+
+class _CreationPreview:
+    """Bounded historical listing, collected during the mandatory member scan."""
+    def __init__(self) -> None:
+        self.entries: list[str] = []
+        self.bytes = 0
+        self.truncated = False
+
+    def add(self, name: str) -> None:
+        if self.truncated:
+            return
+        size = len(json.dumps(name, ensure_ascii=True).encode("ascii")) + 1
+        if len(self.entries) >= 20000 or self.bytes + size > 2 * 1024 * 1024:
+            self.truncated = True
+            return
+        self.entries.append(name)
+        self.bytes += size
+
+    def result(self) -> dict[str, Any]:
+        return {"entries": self.entries, "truncated": self.truncated}
+
+
+def _scan_zip_security(path: str, selected: list[str], limit: int = 5_000_000, *, preview: _CreationPreview | None = None) -> tuple[int, int, int]:
     count = 0
     logical = 0
     growth = 0
     symlinks: set[str] = set()
+    in_scope = _member_scope(selected)
+    protected = _member_scope([*PSEUDO_PREFIXES, JOBS, STAGING, UPLOADS, ROLLBACK, LOGS, RECOVERY])
     try:
         with zipfile.ZipFile(path, "r") as zf:
             infos = zf.infolist()
@@ -93,10 +136,14 @@ def _scan_zip_security(path: str, selected: list[str], limit: int = 5_000_000) -
                 if info.flag_bits & 0x1:
                     raise ValueError("encrypted ZIP archives are not accepted for root restore")
                 clean = validate_member_name(info.filename)
+                if preview is not None:
+                    preview.add(info.filename)
                 if clean == ".linux-archive-explorer/manifest.json":
                     continue
                 absolute = "/" + clean.rstrip("/")
-                if not any(under(absolute, root) for root in selected):
+                if protected(absolute):
+                    raise ValueError(f"archive contains a protected restore member: {absolute}")
+                if not in_scope(absolute):
                     raise ValueError(f"archive contains a member outside its declared restore paths: {absolute}")
                 parts = clean.rstrip("/").split("/")
                 for idx in range(1, len(parts)):
@@ -132,14 +179,16 @@ def _scan_zip_security(path: str, selected: list[str], limit: int = 5_000_000) -
     return count, logical, growth
 
 
-def _scan_archive_security(path: str, selected: list[str], limit: int = 5_000_000) -> tuple[int, int, int]:
+def _scan_archive_security(path: str, selected: list[str], limit: int = 5_000_000, *, preview: _CreationPreview | None = None) -> tuple[int, int, int]:
     """Stream every archive member; reject path escape or content outside manifest scope.
 
     The manifest is only metadata, not a trust token.  A fabricated archive that
     merely copies our manifest name must still be unable to restore extra paths.
     """
     if path.lower().endswith(".zip"):
-        return _scan_zip_security(path, selected, limit)
+        return _scan_zip_security(path, selected, limit, preview=preview)
+    in_scope = _member_scope(selected)
+    protected = _member_scope([*PSEUDO_PREFIXES, JOBS, STAGING, UPLOADS, ROLLBACK, LOGS, RECOVERY])
     stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8")
     proc = subprocess.Popen(
         ["/usr/bin/tar", "--list", "--quoting-style=escape", "--file", path],
@@ -155,10 +204,14 @@ def _scan_archive_security(path: str, selected: list[str], limit: int = 5_000_00
             raw = line.rstrip("\n")
             name = _gnu_escape_decode(raw)
             clean = validate_member_name(name)
+            if preview is not None:
+                preview.add(raw)
             if clean == ".linux-archive-explorer/manifest.json":
                 continue
             absolute = "/" + clean
-            if not any(under(absolute, root) for root in selected):
+            if protected(absolute):
+                raise ValueError(f"archive contains a protected restore member: {absolute}")
+            if not in_scope(absolute):
                 proc.kill()
                 raise ValueError(f"archive contains a member outside its declared restore paths: {absolute}")
             count += 1
@@ -166,11 +219,12 @@ def _scan_archive_security(path: str, selected: list[str], limit: int = 5_000_00
                 proc.kill(); raise ValueError("archive contains more than 5,000,000 members; restore is refused for safety")
         rc = proc.wait(timeout=15)
     finally:
-        try:
-            if proc.poll() is None: proc.kill()
-        except Exception:
-            pass
-    stderr_file.seek(0); err = stderr_file.read(); stderr_file.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        stderr_file.seek(0); err = stderr_file.read(); stderr_file.close()
     if rc != 0:
         raise ValueError((err or "archive listing failed").strip())
     lower = err.lower()
@@ -218,11 +272,12 @@ def _scan_archive_security(path: str, selected: list[str], limit: int = 5_000_00
                         proc.kill(); raise ValueError("archive growth estimate is unreasonably large")
         rc = proc.wait(timeout=15)
     finally:
-        try:
-            if proc.poll() is None: proc.kill()
-        except Exception:
-            pass
-    stderr_file.seek(0); err2 = stderr_file.read(); stderr_file.close()
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        if proc.stdout is not None:
+            proc.stdout.close()
+        stderr_file.seek(0); err2 = stderr_file.read(); stderr_file.close()
     if rc != 0:
         raise ValueError((err2 or "archive size listing failed").strip())
     return count, logical, growth
@@ -304,8 +359,9 @@ def action_validate_created_archive(req: dict[str, Any]) -> dict[str, Any]:
     selected = selected_from_manifest(manifest)
     if selected != job.get("selected_paths"):
         raise ValueError("created archive restore paths differ from the selected files")
-    members, _, _ = _scan_archive_security(archive, selected)
-    return {"restore_compatible": True, "member_count": members}
+    preview = _CreationPreview()
+    members, _, _ = _scan_archive_security(archive, selected, preview=preview)
+    return {"restore_compatible": True, "member_count": members, "creation_preview": preview.result()}
 
 
 def action_inspect(req: dict[str, Any]) -> dict[str, Any]:
@@ -347,6 +403,7 @@ def action_inspect(req: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("not enough free space for restore growth while preserving the filesystem safety reserve")
     plan = new_job(
         "restore-plan",
+        path_policy_revision=2,
         status="inspected",
         message="Archive inspected and ready for confirmation.",
         archive_path=archive,
@@ -385,12 +442,17 @@ def action_queue_restore(req: dict[str, Any]) -> dict[str, Any]:
     plan = load_job(plan_id)
     if plan.get("kind") != "restore-plan" or plan.get("status") != "inspected":
         raise ValueError("restore preview is no longer valid; inspect the archive again")
+    if plan.get("path_policy_revision") != 2:
+        raise ValueError("restore preview uses an older path policy; inspect the archive again")
     if time.time() - int(plan.get("updated_at", 0)) > 1800:
         raise ValueError("restore preview expired; inspect the archive again")
     if req.get("confirmed") is not True:
         raise ValueError("restore confirmation is required")
     if (bool(plan.get("critical")) or bool(plan.get("cross_machine"))) and str(req.get("confirmation_text", "")) != "RESTORE":
         raise ValueError("critical or cross-machine restore requires typing RESTORE")
+    selected = selected_from_manifest(plan.get("manifest") or {})
+    if selected != plan.get("selected_paths"):
+        raise ValueError("restore paths changed or are not canonical; inspect the archive again")
     archive = validate_archive_path(plan.get("archive_path"))
     if sha256_file(archive) != plan.get("archive_sha256"):
         raise ValueError("archive changed after inspection; inspect it again")
@@ -398,22 +460,24 @@ def action_queue_restore(req: dict[str, Any]) -> dict[str, Any]:
     lock = os.path.join(JOBS, "restore.lock")
     fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640)
     os.write(fd, plan_id.encode("ascii", "ignore")); os.close(fd)
-    job = new_job(
-        "restore",
-        plan_id=plan_id,
-        archive_path=archive,
-        archive_sha256=plan["archive_sha256"],
-        selected_paths=plan["selected_paths"],
-        manifest=plan["manifest"],
-        critical=bool(plan.get("critical")),
-        restore_lock=lock,
-    )
     try:
-        _spawn_safe_worker(str(job["id"]), "restore")
+        job = new_job(
+            "restore",
+            snapshot_phase_revision=1,
+            plan_id=plan_id,
+            archive_path=archive,
+            archive_sha256=plan["archive_sha256"],
+            selected_paths=plan["selected_paths"],
+            manifest=plan["manifest"],
+            critical=bool(plan.get("critical")),
+            restore_lock=lock,
+        )
     except Exception:
-        try: os.unlink(lock)
-        except OSError: pass
+        os.unlink(lock)
         raise
+    if not _launch_restore_worker(job, "restore", lock):
+        return {"job_id": job["id"]}
+
     audit("restore.queued", job_id=job["id"], plan_id=plan_id, critical=job["critical"], archive=os.path.basename(archive))
     return {"job_id": job["id"]}
 
@@ -423,21 +487,46 @@ def _spawn_safe_worker(job_id: str, mode: str) -> None:
     os.makedirs(run_base, mode=0o700, exist_ok=True)
     run_dir = os.path.join(run_base, job_id)
     os.makedirs(run_dir, mode=0o700, exist_ok=False)
-    src_self = str(Path(__file__).resolve())
-    src_common = str(HERE / "common.py")
-    src_version = str(Path(config_path()).resolve().parent / "VERSION")
-    dst_self = os.path.join(run_dir, "restore-helper.py")
-    dst_common = os.path.join(run_dir, "common.py")
-    dst_version = os.path.join(run_base, "VERSION")
-    shutil.copy2(src_self, dst_self); shutil.copy2(src_common, dst_common)
-    shutil.copy2(src_version, dst_version)
-    os.chmod(dst_self, 0o700); os.chmod(dst_common, 0o600); os.chmod(dst_version, 0o600)
-    subprocess.Popen(
-        ["/usr/bin/python3", dst_self, "--worker", mode, job_id, run_dir],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        close_fds=True, start_new_session=True, cwd="/",
-        env={**os.environ, "PYTHONPATH": run_dir, "LAE_CONFIG": config_path()},
-    )
+    try:
+        src_self = str(Path(__file__).resolve())
+        src_common = str(HERE / "common.py")
+        src_version = str(Path(config_path()).resolve().parent / "VERSION")
+        dst_self = os.path.join(run_dir, "restore-helper.py")
+        dst_common = os.path.join(run_dir, "common.py")
+        dst_version = os.path.join(run_base, "VERSION")
+        shutil.copy2(src_self, dst_self); shutil.copy2(src_common, dst_common)
+        shutil.copy2(src_version, dst_version)
+        os.chmod(dst_self, 0o700); os.chmod(dst_common, 0o600); os.chmod(dst_version, 0o600)
+        subprocess.Popen(
+            ["/usr/bin/python3", dst_self, "--worker", mode, job_id, run_dir],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            close_fds=True, start_new_session=True, cwd="/",
+            env={**os.environ, "PYTHONPATH": run_dir, "LAE_CONFIG": config_path()},
+        )
+    except Exception:
+        # Only this invocation created the unique worker directory. No
+        # detached worker was launched if preparation/Popen raised.
+        try:
+            shutil.rmtree(run_dir)
+        except OSError as cleanup_exc:
+            app_error("restore.worker_prepare_cleanup_failed", job_id=job_id, error=str(cleanup_exc))
+        raise
+
+
+def _launch_restore_worker(job: dict[str, Any], mode: str, lock: str) -> bool:
+    try:
+        _spawn_safe_worker(str(job["id"]), mode)
+        return True
+    except Exception as exc:
+        try:
+            detail = str(exc) or type(exc).__name__
+            set_job(job, "failed", f"{mode.capitalize()} could not start: {detail}. No filesystem restore or rollback was started by this job.", error=detail)
+            app_error("restore.worker_start_failed", job_id=job["id"], mode=mode, error=detail)
+            audit("restore.worker_start_failed", job_id=job["id"], mode=mode, error=detail)
+        finally:
+            try: os.unlink(lock)
+            except OSError: pass
+        return False
 
 
 def _snapshot_db_path(bundle: str) -> str:
@@ -445,16 +534,18 @@ def _snapshot_db_path(bundle: str) -> str:
 
 
 def _iter_tree(path: str) -> Iterable[str]:
-    if not os.path.lexists(path):
-        return
-    yield path
     try:
         st = os.lstat(path)
-    except OSError:
+    except FileNotFoundError:
         return
+    yield path
     if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
         return
-    for root, dirnames, filenames in os.walk(path, topdown=True, followlinks=False):
+    def walk_error(exc: OSError) -> None:
+        # An incomplete snapshot is unsafe: rollback must not mistake
+        # pre-existing but unreadable paths for files created by restore.
+        raise exc
+    for root, dirnames, filenames in os.walk(path, topdown=True, followlinks=False, onerror=walk_error):
         dirnames[:] = [d for d in dirnames if not is_internal_runtime(os.path.join(root, d)) and not is_pseudo(os.path.join(root, d))]
         for name in dirnames:
             yield os.path.join(root, name)
@@ -512,7 +603,9 @@ def _safety_backup(bundle: str, selected: list[str]) -> str:
         cmd.extend(["--exclude", rel, "--exclude", rel + "/*"])
     cmd.extend(["--files-from", list_path])
     proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
-    if proc.returncode not in (0, 1):
+    if proc.returncode != 0:
+        # GNU tar exit 1 can mean files changed while being archived.
+        # A readable tarball is not necessarily a faithful safety snapshot.
         raise RuntimeError((proc.stderr or "pre-restore safety backup failed").strip())
     verify = subprocess.run(["/usr/bin/tar", "--list", "--file", out], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     if verify.returncode != 0:
@@ -568,23 +661,21 @@ def _remove_new_paths(selected: list[str], db_path: str) -> None:
     new_dirs: list[str] = []
     try:
         for root in selected:
-            if not os.path.lexists(root):
-                continue
             for path in _iter_tree(root):
                 if _path_existed(con, path):
                     continue
                 try:
                     st = os.lstat(path)
-                except OSError:
+                except FileNotFoundError:
                     continue
                 if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
                     new_dirs.append(path)
                 else:
                     try: os.unlink(path)
-                    except OSError: pass
+                    except FileNotFoundError: pass
         for path in sorted(new_dirs, key=lambda p: p.count("/"), reverse=True):
             try: os.rmdir(path)
-            except OSError: pass
+            except FileNotFoundError: pass
     finally:
         con.close()
 
@@ -695,13 +786,33 @@ def _restore_zip(archive: str, selected: list[str]) -> None:
         raise RuntimeError("ZIP restore failed because the archive is invalid") from exc
 
 
+def _fsync_directory(path: str) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _sync_safety_snapshot(bundle: str) -> None:
+    # Make the safety data durable before persisting the extraction phase.
+    # Boot recovery relies on that phase to distinguish a read-only failed
+    # preparation from an interrupted mutation.
+    for name in ("before.tar.gz", "before.tar.gz.sha256", "before.sqlite", "metadata.json"):
+        with open(os.path.join(bundle, name), "rb") as fh:
+            os.fsync(fh.fileno())
+    _fsync_directory(bundle)
+    _fsync_directory(ROLLBACK)
+
+
 def run_restore_job(job_id: str) -> None:
     job = load_job(job_id)
     lock = str(job.get("restore_lock") or os.path.join(JOBS, "restore.lock"))
     selected = [validate_abs(p) for p in job.get("selected_paths", [])]
     bundle = os.path.join(ROLLBACK, f"restore-{time.strftime('%Y%m%d-%H%M%S')}-{job_id}")
-    os.makedirs(bundle, mode=0o700, exist_ok=False)
+    mutation_started = False
     try:
+        os.makedirs(bundle, mode=0o700, exist_ok=False)
         archive = validate_archive_path(job.get("archive_path"))
         if sha256_file(archive) != job.get("archive_sha256"):
             raise RuntimeError("archive checksum changed before restore began")
@@ -715,7 +826,10 @@ def run_restore_job(job_id: str) -> None:
         with open(os.path.join(bundle, "metadata.json"), "w", encoding="utf-8") as fh:
             json.dump(meta, fh, ensure_ascii=False, indent=2); fh.write("\n")
         os.chmod(os.path.join(bundle, "metadata.json"), 0o600)
+        _sync_safety_snapshot(bundle)
         set_job(job, "restoring", "Restoring verified archive contents to their original Linux paths.")
+        _fsync_directory(JOBS)
+        mutation_started = True
         if archive.lower().endswith(".zip"):
             _restore_zip(archive, selected)
         else:
@@ -737,17 +851,21 @@ def run_restore_job(job_id: str) -> None:
         audit("restore.completed", job_id=job_id, rollback_bundle=bundle, selected_count=len(selected), critical=bool(job.get("critical")))
     except Exception as exc:
         rollback_error = None
-        try:
-            if os.path.isdir(bundle) and os.path.isfile(os.path.join(bundle, "before.tar.gz")) and os.path.isfile(_snapshot_db_path(bundle)):
+        rollback_completed = False
+        if mutation_started:
+            try:
                 set_job(job, "rolling-back", f"Restore failed: {exc}. Restoring the pre-restore safety snapshot.")
                 _rollback_bundle(bundle, selected)
-        except Exception as rb:
-            rollback_error = str(rb)
+                rollback_completed = True
+            except Exception as rb:
+                rollback_error = str(rb) or type(rb).__name__
         message = f"Restore failed: {exc}"
         if rollback_error:
             message += f"; automatic rollback also failed: {rollback_error}"
-        else:
+        elif rollback_completed:
             message += "; the pre-restore safety snapshot was automatically restored."
+        else:
+            message += "; extraction did not begin. No automatic filesystem rollback was attempted."
         set_job(job, "failed", message, error=str(exc), rollback_error=rollback_error, rollback_bundle=bundle)
         audit("restore.failed", job_id=job_id, error=str(exc), rollback_error=rollback_error)
         app_error("restore.failed", job_id=job_id, error=str(exc), rollback_error=rollback_error)
@@ -972,13 +1090,14 @@ def action_queue_rollback(req: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("rollback requires typing ROLLBACK")
     lock = os.path.join(JOBS, "restore.lock")
     fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o640); os.close(fd)
-    job = new_job("rollback", original_restore=original_id, rollback_bundle=bundle, selected_paths=original["selected_paths"], restore_lock=lock)
     try:
-        _spawn_safe_worker(str(job["id"]), "rollback")
+        job = new_job("rollback", original_restore=original_id, rollback_bundle=bundle, selected_paths=original["selected_paths"], restore_lock=lock)
     except Exception:
-        try: os.unlink(lock)
-        except OSError: pass
+        os.unlink(lock)
         raise
+    if not _launch_restore_worker(job, "rollback", lock):
+        return {"job_id": job["id"]}
+
     audit("restore.rollback_queued", job_id=job["id"], original_restore=original_id)
     return {"job_id": job["id"]}
 
@@ -1048,6 +1167,11 @@ def recover_interrupted_jobs() -> int:
                 _rollback_bundle(bundle, selected)
                 set_job(job, "completed", "Rollback completed during boot recovery after an interrupted shutdown.")
                 audit("restore.boot_recovery_rollback_completed", job_id=job_id)
+                recovered += 1
+            elif (kind == "restore" and job.get("snapshot_phase_revision") == 1
+                  and str(job.get("status")) in {"queued", "snapshotting"}):
+                set_job(job, "failed", "Restore was interrupted before extraction began. No automatic filesystem rollback was attempted.", rollback_bundle=bundle)
+                audit("restore.boot_recovery_before_extraction", job_id=job_id, kind=kind)
                 recovered += 1
             elif kind == "restore" and complete:
                 set_job(job, "rolling-back", "Restore was interrupted by shutdown; restoring the pre-restore safety snapshot before web service starts.")

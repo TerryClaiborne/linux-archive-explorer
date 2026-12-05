@@ -10,6 +10,7 @@ const state = {
   sort: { key: 'name', direction: 'asc' },
   selected: new Map(),
   selectionAnchor: null,
+  selectionClearEpoch: 0,
   estimateTimer: null,
   estimateGeneration: 0,
   folderPickerPath: '/',
@@ -23,6 +24,8 @@ const state = {
   restoreSource: 'windows',
   restoreUploadId: null,
   restoreLinuxSelectedPath: null,
+  restoreListGeneration: 0,
+  restoreInspectionBusy: false,
   folderPickerPurpose: 'archive-destination',
   settings: { session_timeout: 1800, default_format: 'tar.gz', role: 'user', username: '' },
   contextPath: null,
@@ -274,28 +277,30 @@ function sortedEntries() {
   });
 }
 
-function addExplorerSelection(path,entry){
-  let changed=false;
-
-  // An explicitly selected child replaces any already-selected ancestor.
-  for(const existing of [...state.selected.keys()]){
-    if(existing===path)return false;
-    if(isDescendant(path,existing)){
-      state.selected.delete(existing);
-      changed=true;
-    }
+// Paths supplied by the explorer are absolute, canonical paths. Walking the
+// ancestors avoids comparing every selected sibling for each new selection.
+function* explorerAncestors(path){
+  if(path==='/')return;
+  for(let i=path.lastIndexOf('/');i>0;i=path.lastIndexOf('/',i-1)){
+    yield path.slice(0,i);
   }
+  yield '/';
+}
 
+function addExplorerSelection(path,entry,descendants=null){
+  if(state.selected.has(path))return false;
+  // An explicitly selected child replaces any already-selected ancestor.
+  for(const ancestor of explorerAncestors(path))state.selected.delete(ancestor);
   // Selecting a parent makes separately selected descendants redundant.
   if(entry.is_dir){
-    for(const existing of [...state.selected.keys()]){
-      if(isDescendant(existing,path)){
-        state.selected.delete(existing);
-        changed=true;
+    if(descendants!==null){
+      for(const key of descendants.get(path)||[])state.selected.delete(key);
+    }else{
+      for(const existing of state.selected.keys()){
+        if(isDescendant(existing,path))state.selected.delete(existing);
       }
     }
   }
-
   state.selected.set(path,{
     path,
     name:entry.name,
@@ -305,16 +310,28 @@ function addExplorerSelection(path,entry){
   return true;
 }
 
+// Range and Select All contain siblings in the current directory. Build a
+// temporary index once, only for target directories, rather than scanning the
+// entire growing basket for each directory. Siblings cannot be descendants
+// of each other, so the index remains valid throughout this batch.
+function addExplorerSiblings(items){
+  const eligible=items.filter(item=>item.selectable);
+  const directories=new Map(eligible.filter(item=>item.is_dir).map(item=>[pathJoin(state.currentPath,item.name),[]]));
+  if(directories.size){
+    for(const key of state.selected.keys()){
+      for(const ancestor of explorerAncestors(key)){
+        if(directories.has(ancestor))directories.get(ancestor).push(key);
+      }
+    }
+  }
+  for(const item of eligible)addExplorerSelection(pathJoin(state.currentPath,item.name),item,directories);
+}
+
 function applyExplorerRange(items,index){
   const anchor=state.selectionAnchor;
   if(anchor===null||anchor<0||anchor>=items.length)return false;
 
-  for(let i=Math.min(anchor,index);i<=Math.max(anchor,index);i++){
-    const item=items[i];
-    if(!item.selectable)continue;
-    const p=pathJoin(state.currentPath,item.name);
-    addExplorerSelection(p,item);
-  }
+  addExplorerSiblings(items.slice(Math.min(anchor,index),Math.max(anchor,index)+1));
 
   return true;
 }
@@ -339,7 +356,7 @@ function selectExplorerRow(items,index,entry,ev){
     state.selectionAnchor=index;
   }
 
-  renderFiles();
+  syncExplorerSelectionRows();
   updateSelectionUI();
   maybeSuggestName();
 }
@@ -354,14 +371,13 @@ function renderFiles() {
     tr.dataset.path = path;
     if (selected) tr.classList.add('selected');
     if (!entry.selectable && !entry.is_dir) tr.classList.add('mutedrow');
-    if (entry.protected) tr.dataset.tip='Virtual system location. Browsing is allowed; archive selection and file changes are disabled.';
-    else if(entry.managed) tr.dataset.tip='Linux Archive Explorer managed workspace. Administrators may browse and manage contents with normal safety checks.';
-    const folderTip=(entry.is_dir&&entry.browsable!==false)?`Double-click to open folder: ${path}`:path;
+    if (entry.protected) tr.setAttribute('aria-description','Virtual system location. Browsing is allowed where permitted; archive selection and file changes are disabled.');
+    else if(entry.managed) tr.setAttribute('aria-description','Linux Archive Explorer managed workspace. Administrators may browse and manage contents with normal safety checks.');
     tr.innerHTML = `
-      <td class="checkcol"><input type="checkbox" ${selected?'checked':''} ${entry.selectable?'':'disabled'} aria-label="Select ${escapeHtml(entry.name)} for archive" data-tip="${entry.selectable?'Select for Create Archive or Copy Selected / Cut Selected. Paste is in the right-click menu.':'This system location cannot be archived'}"></td>
-      <td><div class="filenamecell">${fileIcon(entry)}<span class="filename ${entry.is_dir?'foldername':''}" title="${escapeHtml(folderTip)}">${escapeHtml(entry.name)}</span></div></td>
+      <td class="checkcol"><input type="checkbox" ${selected?'checked':''} ${entry.selectable?'':'disabled'} aria-label="Select ${escapeHtml(entry.name)} for archive" aria-description="${entry.selectable?'Select for Create Archive, Copy Selected or Cut Selected. Paste is in the right-click menu.':'This system location cannot be archived'}"></td>
+      <td><div class="filenamecell">${fileIcon(entry)}<span class="filename ${entry.is_dir?'foldername':''}">${escapeHtml(entry.name)}</span></div></td>
       <td>${escapeHtml(typeLabel(entry))}</td>
-      <td class="numcol" ${entry.is_dir?'data-tip="Folder size is calculated on request. Right-click the folder and choose Properties to see its total size."':''}>${entry.is_dir ? '—' : formatBytes(entry.size)}</td>
+      <td class="numcol" ${entry.is_dir?'aria-description="Folder size is calculated on request. Right-click the folder and choose Properties to see its total size."':''}>${entry.is_dir ? '—' : formatBytes(entry.size)}</td>
       <td>${formatModified(entry.modified)}</td>`;
     const cb = tr.querySelector('input[type=checkbox]');
     cb.addEventListener('click', (ev) => { ev.stopPropagation(); state.selectionAnchor=index; toggleSelection(path, entry, cb.checked); });
@@ -379,9 +395,10 @@ function renderFiles() {
         };
 
         clearTimeout(folderClickTimer);
+        const clearEpoch=state.selectionClearEpoch;
         folderClickTimer=setTimeout(()=>{
           folderClickTimer=null;
-          selectExplorerRow(items,index,entry,selectionEvent);
+          if(tr.isConnected&&clearEpoch===state.selectionClearEpoch)selectExplorerRow(items,index,entry,selectionEvent);
         },450);
 
         return;
@@ -422,6 +439,24 @@ function renderFiles() {
   $('loadingState').classList.add('hidden');
   $('emptyState').classList.toggle('hidden', items.length !== 0);
   updateSelectAll(items);
+}
+
+// Selection changes do not change the directory listing. Keep row identity,
+// event handlers, focus and scroll position instead of rebuilding the table.
+function syncExplorerSelectionRows(){
+  let eligible=0,selected=0;
+  for(const row of $('fileRows').rows){
+    const checked=state.selected.has(row.dataset.path);
+    if(row.classList.contains('selected')!==checked)row.classList.toggle('selected',checked);
+    const cb=row.querySelector('input[type=checkbox]');
+    if(!cb)continue;
+    if(cb.checked!==checked)cb.checked=checked;
+    if(!cb.disabled){eligible++;if(checked)selected++;}
+  }
+  const cb=$('selectAll');
+  cb.checked=eligible>0&&selected===eligible;
+  cb.indeterminate=selected>0&&selected<eligible;
+  cb.disabled=eligible===0;
 }
 
 function updateSelectAll(items = sortedEntries()) {
@@ -544,7 +579,7 @@ function toggleSelection(path, entry, add) {
     state.selected.delete(path);
   }
 
-  renderFiles();
+  syncExplorerSelectionRows();
   updateSelectionUI();
   maybeSuggestName();
 }
@@ -587,7 +622,7 @@ function renderSelectionModal(open=true) {
   for (const item of state.selected.values()) {
     const row=document.createElement('div'); row.className='selecteditem';
     row.innerHTML=`<span>${item.is_dir?'📁':'▧'}</span><span class="selectedpath" title="${escapeHtml(item.path)}">${escapeHtml(item.path)}</span><button class="removeitem" title="Remove">×</button>`;
-    row.querySelector('button').onclick=()=>{state.selected.delete(item.path);renderSelectionModal(false);renderFiles();updateSelectionUI();maybeSuggestName();};
+    row.querySelector('button').onclick=()=>{state.selected.delete(item.path);renderSelectionModal(false);syncExplorerSelectionRows();updateSelectionUI();maybeSuggestName();};
     box.appendChild(row);
   }
   if(open)showModal('selectionModal');
@@ -607,7 +642,12 @@ function showModal(id){
   modal.style.zIndex=String(highest+20);
   modal.classList.remove('hidden');
 }
-function hideModal(id){
+function hideModal(id,preserveRestoreUpload=false){
+  if(id==='restoreModal'){
+    if(state.restoreInspectionBusy)return;
+    state.restoreListGeneration++;
+    if(!preserveRestoreUpload){clearRestoreInspection();void discardRestoreUpload();}
+  }
   dismissTooltip();
   const modal=$(id);
   modal.classList.add('hidden');
@@ -641,11 +681,11 @@ function createTreeNode(path, label, depth, expanded=false, protectedFolder=fals
   if(protectedFolder)node.dataset.protected='1';
   const row=document.createElement('div'); row.className='tree-row';
   const tip=protectedFolder?'Protected system/application folder. This location cannot be browsed, selected or archived.':`Open ${path}`;
-  // Use the application's tooltip only. Native title attributes cause a second, white browser tooltip.
-  const toggle=document.createElement('button'); toggle.className='tree-toggle'; toggle.textContent=expanded?'▼':'▶'; toggle.dataset.tip=tip;
+  // Keep the tree free of hover popups while retaining accessible control names.
+  const toggle=document.createElement('button'); toggle.className='tree-toggle'; toggle.textContent=expanded?'▼':'▶'; toggle.setAttribute('aria-label',`Expand or collapse ${path}`);
   const folder=document.createElement('span'); folder.className='tree-folder'; folder.textContent='📁';
-  const text=document.createElement('span'); text.className='tree-label'; text.textContent=label; text.dataset.tip=tip;
-  row.dataset.tip=tip;
+  const text=document.createElement('span'); text.className='tree-label'; text.textContent=label;
+  row.setAttribute('aria-description',tip);
   if(protectedFolder){
     row.classList.add('protected');
     row.setAttribute('aria-disabled','true');
@@ -803,8 +843,8 @@ async function pollJob(jobId){
     const winStatus=job.windows_requested?'Ready — click Download to Windows':'Not requested';
     showResult(job,true,winStatus);
     delete $('archiveName').dataset.edited;
-    state.selected.clear();
-    renderFiles(); updateSelectionUI(); maybeSuggestName();
+    state.selected.clear();state.selectionClearEpoch++;
+    syncExplorerSelectionRows(); updateSelectionUI(); maybeSuggestName();
     if(job.linux_path)await refreshAfterLinuxMutation({containers:[parentPath(job.linux_path)]});
   }catch(err){hideModal('progressModal');toast(err.message,6000);}
 }
@@ -821,17 +861,40 @@ function showResult(job,success,winStatus){
 
 async function openArchiveContents(){
   if(!state.lastJob)return;
-  try{const data=(state.lastArchivePreview?.jobId===state.lastJob.id?state.lastArchivePreview:await api(`api/archive.php?id=${encodeURIComponent(state.lastJob.id)}`));state.archiveContextPath=state.lastJob.linux_path||null;$('archiveContentTitle').textContent=state.lastJob.filename;$('archiveEntries').innerHTML=data.entries.map(x=>`<div class="archiveentry">${escapeHtml(x)}</div>`).join('');$('archiveEntryCount').textContent=`${data.entries.length} entries${data.truncated?' (first entries shown)':''}`;$('archiveVerifyStatus').textContent=`✓ Archive verified on Linux before download — SHA-256 ${state.lastJob.sha256||'available in result'}. A Windows-saved copy must be independently inspected after download.`;$('archiveVerifyStatus').className='archive-verify-status verified';for(const id of ['archiveVerifyBtn','archiveRestoreBtn','archiveDeleteBtn']){if($(id))$(id).disabled=!state.archiveContextPath;}showModal('archiveModal');}catch(err){toast(err.message,5000);}
+  try{const data=(state.lastArchivePreview?.jobId===state.lastJob.id?state.lastArchivePreview:await api(`api/archive.php?id=${encodeURIComponent(state.lastJob.id)}`));state.archiveContextPath=state.lastJob.linux_path||null;$('archiveContentTitle').textContent=state.lastJob.filename;$('archiveEntries').innerHTML=data.entries.map(x=>`<div class="archiveentry">${escapeHtml(x)}</div>`).join('');$('archiveEntryCount').textContent=`${data.entries.length} entries${data.truncated?' (first entries shown)':''}`;$('archiveVerifyStatus').textContent=`✓ Archive verified on Linux before download — SHA-256 ${state.lastJob.sha256||'available in result'}. This is the creation-time listing, not a fresh check of a saved copy. Inspect a Windows-saved copy independently after download.`;$('archiveVerifyStatus').className='archive-verify-status verified';for(const id of ['archiveVerifyBtn','archiveRestoreBtn','archiveDeleteBtn']){if($(id))$(id).disabled=!state.archiveContextPath;}showModal('archiveModal');}catch(err){toast(err.message,5000);}
 }
 
 const archiveSuffix=/\.(tar|tar\.gz|tgz|tar\.xz|txz|tar\.zst|tzst|zip)$/i;
 
-async function discardRestoreUpload(){
-  const id=state.restoreUploadId;
+async function discardRestoreUpload(id=state.restoreUploadId){
   if(!id)return;
-  state.restoreUploadId=null;
+  if(state.restoreUploadId===id)state.restoreUploadId=null;
   try{await api('api/upload.php?action=discard',{method:'POST',body:JSON.stringify({upload_id:id})});}
   catch(e){console.warn('Restore upload cleanup deferred to scheduled cleanup:',e.message);}
+}
+function showRestoreStep(step,message){
+  for(const item of document.querySelectorAll('[data-restore-step]')){
+    if(Number(item.dataset.restoreStep)===step)item.setAttribute('aria-current','step');
+    else item.removeAttribute('aria-current');
+  }
+  $('restoreNextStep').textContent=message;
+}
+function showRestoreWindowsFile(file){
+  $('restoreFileCard').classList.toggle('has-file',Boolean(file));
+  $('restoreFileLabel').textContent=file?'✓ Selected archive':'No archive selected';
+  $('restoreFileName').textContent=file?`${file.name} — ${formatBytes(file.size)}`:'';
+}
+function setRestoreInspectionBusy(busy){
+  state.restoreInspectionBusy=busy;
+  for(const control of document.querySelectorAll('#restoreModal .source-tab,#restoreFile,#chooseRestoreLinux,#restoreHistoryBtn,#restoreModal [data-close="restoreModal"],#restoreArchiveList .restore-archive-row'))control.disabled=busy;
+  $('restoreModal').setAttribute('aria-busy',String(busy));
+  if(busy)$('inspectRestoreBtn').disabled=true;
+}
+function showRestoreSourceGuidance(){
+  if(state.restoreInspectionBusy)return;
+  const ready=state.restoreSource==='windows'?Boolean($('restoreFile').files.length):Boolean(state.restoreLinuxSelectedPath);
+  $('inspectRestoreBtn').disabled=!ready;
+  showRestoreStep(ready?2:1,ready?'Step 2: Click Inspect Archive to verify the selected backup and preview its original Linux locations. No files will be changed.':'Step 1: Choose an archive from Windows or Linux.');
 }
 function clearRestoreInspection(){
   state.restorePlan=null;
@@ -840,30 +903,36 @@ function clearRestoreInspection(){
   $('inspectRestoreBtn').textContent='Inspect Archive';
   $('inspectRestoreBtn').dataset.tip='Verify the selected archive and show what a restore would change';
   $('restoreStatus').textContent='';
+  showRestoreStep(1,'Step 1: Choose an archive from Windows or Linux.');
 }
 function resetRestore(){
+  state.restoreListGeneration++;
   clearRestoreInspection();
-  state.restoreUploadId=null;state.restoreLinuxSelectedPath=null;
+  void discardRestoreUpload();state.restoreLinuxSelectedPath=null;
   // File inputs retain their FileList across modal closes: clear it explicitly.
-  $('restoreFile').value='';$('restoreFileName').textContent='No file selected';
+  $('restoreFile').value='';showRestoreWindowsFile(null);
   $('uploadProgress').classList.add('hidden');$('uploadFill').style.width='0%';$('uploadText').textContent='';
   $('restoreArchiveList').innerHTML='';
 }
 
 
-async function openRestore(){resetRestore();showModal('restoreModal');setRestoreSource('windows');}
-function setRestoreSource(which){
-  if(state.restoreSource!==which)clearRestoreInspection();
-  state.restoreSource=which;document.querySelectorAll('.source-tab').forEach(b=>b.classList.toggle('active',b.dataset.source===which));
+async function openRestore(){if(state.restoreInspectionBusy)return;resetRestore();showModal('restoreModal');setRestoreSource('windows');}
+function setRestoreSource(which,preselectPath=null){
+  if(state.restoreInspectionBusy)return;
+  if(which!==state.restoreSource){void discardRestoreUpload();$('restoreFile').value='';showRestoreWindowsFile(null);$('uploadProgress').classList.add('hidden');}
+  state.restoreListGeneration++;
+  clearRestoreInspection();
+  state.restoreSource=which;document.querySelectorAll('.source-tab').forEach(b=>{const active=b.dataset.source===which;b.classList.toggle('active',active);b.setAttribute('aria-pressed',String(active));});
   $('restoreWindowsSource').classList.toggle('hidden',which!=='windows');$('restoreLinuxSource').classList.toggle('hidden',which!=='linux');
-  $('inspectRestoreBtn').disabled=which==='windows'?!$('restoreFile').files.length:!state.restoreLinuxSelectedPath;
-  if(which==='linux')loadRestoreArchiveList($('restoreLinuxPath').value);
+  showRestoreSourceGuidance();
+  if(which==='linux')return loadRestoreArchiveList($('restoreLinuxPath').value,preselectPath);
 }
 
 async function uploadRestoreFile(file){
   const started=await api('api/upload.php?action=start',{method:'POST',body:JSON.stringify({name:file.name,size:file.size})});
   const id=started.upload_id, chunkSize=started.chunk_bytes||8388608; let offset=0;
   $('uploadProgress').classList.remove('hidden');
+  try{
   while(offset<file.size){
     const chunk=file.slice(offset,Math.min(file.size,offset+chunkSize));
     const response=await fetch('api/upload.php?action=chunk',{method:'PUT',credentials:'same-origin',headers:{'X-CSRF-Token':csrf,'X-Upload-Id':id,'X-Chunk-Offset':String(offset)},body:chunk});
@@ -872,23 +941,32 @@ async function uploadRestoreFile(file){
   }
   const done=await api('api/upload.php?action=finish',{method:'POST',body:JSON.stringify({upload_id:id})});
   $('uploadFill').style.width='100%';$('uploadText').textContent=`Upload complete — SHA-256 ${done.sha256}`;state.restoreUploadId=id;return done;
+  }catch(err){await discardRestoreUpload(id);$('uploadProgress').classList.add('hidden');throw err;}
 }
 
 async function loadRestoreArchiveList(path,preselectPath=null){
-  const box=$('restoreArchiveList');box.innerHTML='<div class="restore-empty">Loading archives…</div>';state.restoreLinuxSelectedPath=null;$('inspectRestoreBtn').disabled=true;
+  if(state.restoreInspectionBusy)return;
+  const generation=++state.restoreListGeneration;
+  clearRestoreInspection();
+  const box=$('restoreArchiveList');box.innerHTML='<div class="restore-empty">Loading archives…</div>';state.restoreLinuxSelectedPath=null;showRestoreSourceGuidance();
   try{
-    const data=await api(`api/list.php?path=${encodeURIComponent(path)}`);const files=data.entries.filter(e=>!e.is_dir&&archiveSuffix.test(e.name));box.innerHTML='';
-    for(const e of files){const full=pathJoin(path,e.name);const row=document.createElement('button');row.type='button';row.className='restore-archive-row';row.dataset.tip=`Select ${e.name} for inspection before restore`;row.innerHTML=`<span class="restore-selected-mark" aria-hidden="true">○</span><span class="fileicon file archive">${e.name.toLowerCase().endsWith('.zip')?'ZIP':'TAR'}</span><span class="restore-archive-name">${escapeHtml(e.name)}</span><span>${formatBytes(e.size)}</span><span>${formatModified(e.modified)}</span>`;row.setAttribute('aria-pressed','false');row.onclick=()=>{clearRestoreInspection();document.querySelectorAll('.restore-archive-row.selected').forEach(x=>{x.classList.remove('selected');x.setAttribute('aria-pressed','false');x.querySelector('.restore-selected-mark').textContent='○';});row.classList.add('selected');row.setAttribute('aria-pressed','true');row.querySelector('.restore-selected-mark').textContent='✓';state.restoreLinuxSelectedPath=full;$('inspectRestoreBtn').disabled=false;};box.appendChild(row);if(preselectPath&&full===preselectPath){row.click();}}
+    const data=await api(`api/list.php?path=${encodeURIComponent(path)}`);
+    if(generation!==state.restoreListGeneration||state.restoreSource!=='linux')return;
+    const files=data.entries.filter(e=>!e.is_dir&&archiveSuffix.test(e.name));box.innerHTML='';
+    for(const e of files){const full=pathJoin(path,e.name);const row=document.createElement('button');row.type='button';row.className='restore-archive-row';row.setAttribute('aria-description','Select for inspection before restore');row.innerHTML=`<span class="restore-selected-mark" aria-hidden="true">○</span><span class="fileicon file archive">${e.name.toLowerCase().endsWith('.zip')?'ZIP':'TAR'}</span><span class="restore-archive-name">${escapeHtml(e.name)}</span><span>${formatBytes(e.size)}</span><span>${formatModified(e.modified)}</span>`;row.setAttribute('aria-pressed','false');row.onclick=()=>{if(state.restoreInspectionBusy)return;clearRestoreInspection();document.querySelectorAll('.restore-archive-row.selected').forEach(x=>{x.classList.remove('selected');x.setAttribute('aria-pressed','false');x.querySelector('.restore-selected-mark').textContent='○';});row.classList.add('selected');row.setAttribute('aria-pressed','true');row.querySelector('.restore-selected-mark').textContent='✓';state.restoreLinuxSelectedPath=full;showRestoreSourceGuidance();};box.appendChild(row);if(preselectPath&&full===preselectPath){row.click();}}
     if(!files.length)box.innerHTML='<div class="restore-empty">No supported tar or ZIP archives found in this folder.</div>';
-  }catch(err){box.innerHTML=`<div class="restore-empty error">${escapeHtml(err.message)}</div>`;}
+  }catch(err){if(generation===state.restoreListGeneration&&state.restoreSource==='linux')box.innerHTML=`<div class="restore-empty error">${escapeHtml(err.message)}</div>`;}
 }
 
 async function inspectRestore(){
+  if(state.restoreInspectionBusy||$('inspectRestoreBtn').disabled)return;
   // A second inspection is a real action, not a silently disabled button.
   // Invalidate an old plan before rechecking so a failed check cannot restore stale data.
   clearRestoreInspection();
+  setRestoreInspectionBusy(true);
   $('restoreStatus').textContent='Inspecting archive…';
   $('inspectRestoreBtn').textContent='Inspecting…';
+  showRestoreStep(2,'Step 2: Inspecting archive. Please allow verification to finish before changing the selection or closing Restore. No files are being restored.');
   try{
     let payload={action:'inspect'};
     if(state.restoreSource==='windows'){
@@ -901,45 +979,93 @@ async function inspectRestore(){
     $('restorePreview').classList.remove('hidden');$('continueRestoreBtn').classList.remove('hidden');
     $('inspectRestoreBtn').disabled=false;$('inspectRestoreBtn').textContent='Inspect Again';
     $('inspectRestoreBtn').dataset.tip='Recheck the selected archive and refresh the restore preview. No files are changed.';
-    $('restoreStatus').textContent='Archive inspection passed. You may inspect again or continue to Restore.';
+    $('restoreStatus').textContent='Archive inspection passed.';
+    showRestoreStep(3,'Step 3: Review the archive and original restore locations below, then click Continue to Restore. A separate warning and confirmation are required.');
   }catch(err){
     $('inspectRestoreBtn').disabled=false;$('inspectRestoreBtn').textContent='Retry Inspection';
     $('inspectRestoreBtn').dataset.tip='Retry archive verification after the inspection failed';
-    $('restoreStatus').textContent=`Inspection failed: ${err.message}`;toast(err.message,7000);
-  }
+    $('restoreStatus').textContent=`Inspection failed: ${err.message}`;
+    showRestoreStep(2,'Inspection failed. Review the error, then retry inspection or choose a different archive. No files have been restored.');toast(err.message,7000);
+  }finally{setRestoreInspectionBusy(false);}
 }
 
 function openRestoreConfirmation(){
-  if(!state.restorePlan)return;const p=state.restorePlan;
+  if(state.restoreInspectionBusy||!state.restorePlan)return;const p=state.restorePlan;
   $('restoreAcknowledge').checked=false;$('restoreConfirmText').value='';$('criticalConfirmBox').classList.toggle('hidden',!(p.critical||p.cross_machine));$('confirmRestoreBtn').disabled=true;
   $('restoreConfirmSummary').innerHTML=`<div><b>Archive:</b> ${escapeHtml(p.archive)}</div><div><b>Restore locations:</b> ${(p.selected_paths||[]).length}</div><div><b>Existing selected roots:</b> ${p.existing_selected_roots}</div><div><b>Critical system paths:</b> ${p.critical?'YES':'No'}</div>${p.cross_machine?`<div><b>Different source machine:</b> ${escapeHtml(p.manifest?.hostname||'Unknown')} → ${escapeHtml(p.destination_hostname||'Unknown')} (type RESTORE)</div>`:''}`;
   showModal('restoreConfirmModal');
 }
-function updateRestoreConfirm(){const ok=$('restoreAcknowledge').checked&&(!(state.restorePlan?.critical||state.restorePlan?.cross_machine)||$('restoreConfirmText').value==='RESTORE');$('confirmRestoreBtn').disabled=!ok;}
+function updateRestoreConfirm(){const ok=Boolean(state.restorePlan)&&!state.restoreInspectionBusy&&$('restoreAcknowledge').checked&&(!(state.restorePlan?.critical||state.restorePlan?.cross_machine)||$('restoreConfirmText').value==='RESTORE');$('confirmRestoreBtn').disabled=!ok;}
 
 async function queueRestore(){
-  try{
-    hideModal('restoreConfirmModal');hideModal('restoreModal');showModal('progressModal');$('progressModalTitle').textContent='Restore Archive';$('progressTitle').textContent='Preparing restore…';$('progressMessage').textContent='Creating the protected restore job.';$('stageFill').style.width='5%';
-    const data=await api('api/restore.php',{method:'POST',body:JSON.stringify({action:'queue',plan_id:state.restorePlan.plan_id,confirmed:true,confirmation_text:(state.restorePlan.critical||state.restorePlan.cross_machine)?'RESTORE':''})});
-    const job=await watchJob(data.job_id,j=>applyProgress(j,'Restoring'));
-    hideModal('progressModal');
-    state.lastRestoreJob=job;
-    await discardRestoreUpload();
-    await refreshAfterLinuxMutation({containers:[state.currentPath],tree:true});
-    if(job.status==='completed'){
-      state.selected.clear();
-      state.selectionAnchor=null;
-      refreshSelectionState();
-    }
-    showRestoreResult(job);
-  }catch(err){hideModal('progressModal');toast(err.message,8000);}
+  if(state.restoreInspectionBusy||!state.restorePlan||$('confirmRestoreBtn').disabled)return;
+  $('confirmRestoreBtn').disabled=true;
+  await runRestoreOperation('restore',{action:'queue',plan_id:state.restorePlan.plan_id,confirmed:true,confirmation_text:(state.restorePlan.critical||state.restorePlan.cross_machine)?'RESTORE':''});
 }
+
+async function runRestoreOperation(kind,payload){
+  const isRollback=kind==='rollback';
+  let jobId=null,job;
+  try{
+    if(isRollback){hideModal('rollbackConfirmModal');hideModal('restoreResultModal');}
+    else{hideModal('restoreConfirmModal');hideModal('restoreModal',true);}
+    showModal('progressModal');$('progressModalTitle').textContent=isRollback?'Rollback Restore':'Restore Archive';
+    $('progressTitle').textContent=isRollback?'Preparing rollback…':'Preparing restore…';
+    $('progressMessage').textContent=isRollback?'Loading the pre-restore safety package.':'Creating the protected restore job.';
+    $('stageFill').style.width=isRollback?'8%':'5%';$('stageCaption').textContent='Preparing';
+    const data=await api('api/restore.php',{method:'POST',body:JSON.stringify(payload)});
+    jobId=data.job_id;
+    job=await watchJob(jobId,j=>applyProgress(j,isRollback?'Rolling back':'Restoring'));
+  }catch(err){
+    hideModal('progressModal');
+    // A lost request/response is not proof that the operation never ran.
+    // Retain any uploaded archive while the final state is unknown.
+    showRestoreResult({kind,status:'unknown',message:err.message,id:jobId});
+    return;
+  }
+  hideModal('progressModal');
+  state.lastRestoreJob=job;state.historyRollbackId=null;
+  // Display the verified terminal outcome before unrelated refresh requests.
+  showRestoreResult(job);
+  try{
+    if(!isRollback){
+      await discardRestoreUpload();
+      if(job.status==='completed'){
+        state.selected.clear();state.selectionClearEpoch++;state.selectionAnchor=null;
+        refreshSelectionState();
+      }
+    }
+    await refreshAfterLinuxMutation({containers:[state.currentPath],tree:true});
+  }catch(err){
+    console.warn('Restore finished; directory refresh failed:',err.message);
+    toast('Operation result is shown. Directory refresh failed; refresh the file view when ready.',8000);
+  }
+}
+
 function showRestoreResult(job){
-  const success=job.status==='completed',isRollback=job.kind==='rollback';$('restoreResultHeading').textContent=isRollback?(success?'Rollback Complete':'Rollback Failed'):(success?'Restore Complete':'Restore Failed');$('restoreResultBanner').className='resultbanner '+(success?'success':'error');$('restoreResultTitle').textContent=isRollback?(success?'Rollback completed and verified':'Rollback did not complete'):(success?'Restore completed and verified':'Restore did not complete');$('restoreResultText').textContent=job.message||'';$('restoreRollbackPath').textContent=job.rollback_bundle||'—';$('restoreResultStatus').textContent=job.status||'—';$('rollbackRestoreBtn').style.display=success&&!isRollback?'inline-block':'none';const w=$('restoreResultWarning');if(!success){w.textContent=job.rollback_error?'Automatic rollback also reported a problem. Review the audit log before making more changes.':'The pre-restore safety snapshot was automatically restored when possible.';w.classList.remove('hidden');}else w.classList.add('hidden');showModal('restoreResultModal');
+  const success=job.status==='completed',unknown=job.status==='unknown',isRollback=job.kind==='rollback';
+  const operation=isRollback?'Rollback':'Restore';
+  $('restoreResultHeading').textContent=operation+(success?' Complete':unknown?' Status Unknown':' Failed');
+  $('restoreResultBanner').className='resultbanner '+(success?'success':'error');
+  $('restoreResultIcon').textContent=success?'✓':'!';
+  $('restoreResultTitle').textContent=success?operation+' completed and verified':unknown?operation+' outcome could not be confirmed':operation+' did not complete';
+  $('restoreResultText').textContent=job.message||'';
+  $('restoreRollbackPath').textContent=job.rollback_bundle||'—';
+  $('restoreResultStatus').textContent=unknown?'Not confirmed'+(job.id?' · Job '+job.id:''):(job.status||'—');
+  $('rollbackRestoreBtn').style.display=success&&!isRollback?'inline-block':'none';
+  const w=$('restoreResultWarning');
+  if(!success){
+    w.textContent=unknown?'Do not retry yet. Check Restore History and the operation status before making more changes. The request may have reached the server.':(job.rollback_error||job.recovery_error)?'Recovery also reported a problem. Keep the safety backup and review the audit log before making more changes.':'Read the operation details above. Check Restore History and the affected files before retrying. An automatic rollback is not assumed.';
+    w.classList.remove('hidden');
+  }else{w.textContent='';w.classList.add('hidden');}
+  showModal('restoreResultModal');
 }
 
 async function queueRollback(){
-  try{hideModal('rollbackConfirmModal');hideModal('restoreResultModal');showModal('progressModal');$('progressModalTitle').textContent='Rollback Restore';$('progressTitle').textContent='Preparing rollback…';$('progressMessage').textContent='Loading the pre-restore safety package.';$('stageFill').style.width='8%';const data=await api('api/restore.php',{method:'POST',body:JSON.stringify({action:'rollback',job_id:state.historyRollbackId||state.lastRestoreJob.id,confirmed:true,confirmation_text:'ROLLBACK'})});const job=await watchJob(data.job_id,j=>applyProgress(j,'Rolling back'));hideModal('progressModal');state.lastRestoreJob=job;state.historyRollbackId=null;await refreshAfterLinuxMutation({containers:[state.currentPath],tree:true});showRestoreResult(job);}catch(err){hideModal('progressModal');toast(err.message,8000);}
+  const id=state.historyRollbackId||state.lastRestoreJob?.id;
+  if(!id)return;
+  $('confirmRollbackBtn').disabled=true;
+  await runRestoreOperation('rollback',{action:'rollback',job_id:id,confirmed:true,confirmation_text:'ROLLBACK'});
 }
 
 
@@ -1170,9 +1296,10 @@ async function verifyArchivePath(path){
 }
 async function copyArchiveSha(path){const data=await api(`api/file.php?action=archive&mode=info&path=${encodeURIComponent(path)}`);try{await navigator.clipboard.writeText(data.sha256);toast('SHA-256 copied.');}catch{toast(`SHA-256: ${data.sha256}`,7000);}}
 async function openRestoreForPath(path){
+  if(state.restoreInspectionBusy)return;
   if(!isAdmin()){toast('Administrator permission is required for Restore.');return;}
-  resetRestore();state.restoreSource='linux';state.restoreLinuxSelectedPath=path;$('restoreLinuxPath').value=parentPath(path);showModal('restoreModal');setRestoreSource('linux');
-  await loadRestoreArchiveList(parentPath(path),path);
+  resetRestore();$('restoreLinuxPath').value=parentPath(path);showModal('restoreModal');
+  await setRestoreSource('linux',path);
 }
 
 async function stagePathDownload(path){return api('api/file.php',{method:'POST',body:JSON.stringify({action:'stage-download',path})});}
@@ -1434,8 +1561,8 @@ function renderTransferSelectionState(side){const box=$(side==='linux'?'transfer
 function buildTransferRow(side,item,index){
   const row=document.createElement('div');row.className='transferitem';row.tabIndex=0;const key=transferKey(side,item);row.dataset.key=key;
   const isDir=side==='linux'?item.is_dir:item.kind==='directory';const size=side==='linux'?(isDir?'Folder':formatBytes(item.size)):(isDir?'Folder':'File');const icon=side==='linux'?fileIcon(item):`<span class="fileicon ${isDir?'folder':'file'}">${isDir?'📁':'FILE'}</span>`;
-  row.innerHTML=`<input class="transfercheck" type="checkbox" aria-label="Select ${escapeHtml(item.name)}" data-tip="Select or deselect ${escapeHtml(item.name)}">${icon}<span>${escapeHtml(item.name)}</span><small>${size}</small>`;
-  if(isDir){row.querySelector('.fileicon').title='Double-click to open folder';row.children[2].title='Double-click to open folder';}
+  row.innerHTML=`<input class="transfercheck" type="checkbox" aria-label="Select ${escapeHtml(item.name)}">${icon}<span>${escapeHtml(item.name)}</span><small>${size}</small>`;
+  if(isDir)row.setAttribute('aria-description','Double-click or press Enter to open folder');
   // Drag copies only; prevent protected Linux virtual/system paths from becoming drag sources.
   const protectedEntry=side==='linux'&&Boolean(item.protected);
   row.draggable=!protectedEntry;row.dataset.isDir=isDir?'1':'0';row.dataset.side=side;
@@ -1589,7 +1716,7 @@ async function pasteTransferClipboard(destinationSide,destination){
       return;
     }
     if(clip.side==='linux'&&destinationSide==='windows'){
-      const result=await copyLinuxItemsToWindows([...clip.items],destination);
+      const result=await copyLinuxItemsToWindows([...clip.items],destination,clip.mode!=='move');
       if(clip.mode==='move'){
         const remaining=[];
         for(const r of result.itemResults){
@@ -1816,7 +1943,33 @@ async function copyLinuxFileToWindows(path,dir,filename){
   await saveStagedJobToHandle(staged,dir,picked.name,picked.choice==='replace');
   return true;
 }
-async function copyLinuxItemToWindows(item,dir){
+async function copyLinuxSmallFileBatch(entries,parent,folderName){
+  const data=await api('api/file.php',{method:'POST',body:JSON.stringify({action:'stage-download-batch',paths:entries.map(e=>e.path)})});
+  const prepared=data.items||[];
+  const ids=prepared.filter(x=>x.ok).map(x=>x.job_id);
+  let files=0,skipped=0;
+  try{
+    if(prepared.length!==entries.length)throw new Error('Incomplete transfer preparation response.');
+    for(let i=0;i<entries.length;i++){
+      const e=entries[i],staged=prepared[i];
+      $('transferStatus').textContent=`Copying ${folderName}/${e.relative}…`;
+      const choice=await chooseWindowsConflict(parent,e.relative.split('/').pop(),false);
+      if(choice.choice==='skip'){skipped++;continue;}
+      if(!staged.ok)throw new Error(staged.error||'File preparation failed.');
+      await saveStagedJobToHandle(staged,parent,choice.name,choice.choice==='replace');
+      files++;
+    }
+    return {files,skipped};
+  }finally{
+    if(ids.length){
+      try{
+        const released=await api('api/file.php',{method:'POST',body:JSON.stringify({action:'release-download-batch',job_ids:ids})});
+        if(!released.released)throw new Error('Some staged files could not be released.');
+      }catch(err){console.error('Batch staging release:',err);toast('Temporary transfer cleanup deferred to scheduled maintenance.',6500);}
+    }
+  }
+}
+async function copyLinuxItemToWindows(item,dir,batchSmallFiles=true){
   if(!item.is_dir){
     $('transferStatus').textContent=`Copying ${item.name} to Windows…`;
     const copied=await copyLinuxFileToWindows(item.path,dir,item.name);
@@ -1831,7 +1984,8 @@ async function copyLinuxItemToWindows(item,dir){
   // Map source-relative directory names to the actual destination handle. This
   // retains Keep Both renames and never copies into a skipped subtree.
   const handles=new Map([['',root]]);
-  for(const e of walked.entries){
+  for(let index=0;index<walked.entries.length;index++){
+    const e=walked.entries[index];
     const parts=e.relative.split('/').filter(Boolean);
     const parentPath=parts.slice(0,-1).join('/');
     const parent=handles.get(parentPath);
@@ -1842,6 +1996,17 @@ async function copyLinuxItemToWindows(item,dir){
       const handle=await parent.getDirectoryHandle(dirChoice.name,{create:true});
       handles.set(e.relative,handle);
       continue;
+    }
+    // Preserve conflict order and existing directory handle mapping. Only
+    // group consecutive small files sharing this already resolved parent.
+    const eligible=x=>x&&!x.is_dir&&!x.is_symlink&&Number.isSafeInteger(x.size)&&x.size>=0&&x.size<=512*1024&&x.relative.split('/').slice(0,-1).join('/')===parentPath;
+    if(batchSmallFiles&&eligible(e)){
+      const batch=[e];
+      while(batch.length<16&&eligible(walked.entries[index+batch.length]))batch.push(walked.entries[index+batch.length]);
+      if(batch.length>1){
+        const result=await copyLinuxSmallFileBatch(batch,parent,item.name);
+        files+=result.files;skipped+=result.skipped;index+=batch.length-1;continue;
+      }
     }
     $('transferStatus').textContent=`Copying ${item.name}/${e.relative}…`;
     if(await copyLinuxFileToWindows(e.path,parent,parts[parts.length-1]))files++;else skipped++;
@@ -1863,7 +2028,7 @@ async function browserDownloadLinuxItems(items){
   clearTransferSelection('linux');
   $('transferStatus').textContent=items.length===1&&!items[0].is_dir?'Browser download requested for the selected file.':'Browser download requested as one ZIP.';
 }
-async function copyLinuxItemsToWindows(items,dir){
+async function copyLinuxItemsToWindows(items,dir,batchSmallFiles=true){
   resetTransferConflictPolicy();
   if(!items.length)throw new Error('Select one or more Linux files/folders first.');
   if(!dir||!(await ensureWindowsPermission()))throw new Error('Choose and authorize a Windows destination folder before dragging Linux files to Windows.');
@@ -1872,7 +2037,7 @@ async function copyLinuxItemsToWindows(items,dir){
     for(const item of items){
       if(item.protected)throw new Error(`Protected Linux item cannot be transferred: ${item.name}`);
       try{
-        const r=await copyLinuxItemToWindows(item,dir);files+=r.files;folders+=r.folders;skipped+=r.skipped;itemResults.push({item,...r,complete:r.skipped===0});
+        const r=await copyLinuxItemToWindows(item,dir,batchSmallFiles);files+=r.files;folders+=r.folders;skipped+=r.skipped;itemResults.push({item,...r,complete:r.skipped===0});
       }catch(err){
         if(err?.browserDownloadFallback&&items.length===1&&!item.is_dir){await browserDownloadLinuxItems(items);fallback=true;itemResults.push({item,files:0,folders:0,skipped:1,complete:false,fallback:true});break;}
         throw err;
@@ -2013,23 +2178,23 @@ async function handleExplorerDrop(ev,destination=state.currentPath){
 }
 
 const helpSections={
-  start:{title:'Getting Started',html:'<h2>Getting Started</h2><p>Back, Forward, Up, + Folder, + File, Copy Selected, Cut Selected, the Linux directory path and Search are all in one compact toolbar row, in that order. Protected virtual folders such as /dev, /proc, /sys and /run appear greyed out in both the tree and file list; they cannot be browsed or selected. Hover to see the reason. The subtle green oval beside the title shows the machine hostname.</p><p>Browse Linux like File Explorer. Select files or folders, name the archive, choose Windows, Linux, or Both, then select <b>Create Archive</b>. After a successful archive, the selection clears automatically so the next job starts clean.</p><p>For a new item, click <b>+ Folder</b> or <b>+ File</b> in the toolbar; these work even when the file list has no empty area. The right-click background menu has the same choices. Checkboxes select items for <b>Create Archive</b> or <b>Copy Selected</b>/<b>Cut Selected</b>; nothing is archived or moved by merely checking a box.</p><p>Right-click files, folders and archives for Explorer-style actions such as Open, Copy, Rename, Properties, View Archive, Verify, Restore and Delete where your account role allows them.</p>'},
+  start:{title:'Getting Started',html:'<h2>Getting Started</h2><p>Back, Forward, Up, + Folder, + File, Copy Selected, Cut Selected, the Linux directory path and Search are all in one compact toolbar row, in that order. Protected virtual folders such as /dev, /proc, /sys and /run appear greyed out in both the tree and file list; they cannot be browsed or selected. Protected entries are not selectable. File and folder browsing is kept free of pop-up tooltips; right-click Properties for available details. The subtle green oval beside the title shows the machine hostname.</p><p>Browse Linux like File Explorer. Select files or folders, name the archive, choose Windows, Linux, or Both, then select <b>Create Archive</b>. After a successful archive, the selection clears automatically so the next job starts clean.</p><p>For a new item, click <b>+ Folder</b> or <b>+ File</b> in the toolbar; these work even when the file list has no empty area. The right-click background menu has the same choices. Checkboxes select items for <b>Create Archive</b> or <b>Copy Selected</b>/<b>Cut Selected</b>; nothing is archived or moved by merely checking a box.</p><p>Right-click files, folders and archives for Explorer-style actions such as Open, Copy, Rename, Properties, View Archive, Verify, Restore and Delete where your account role allows them.</p>'},
   fileops:{title:'Copy, Cut and Paste',html:'<h2>Copy, Cut and Paste on Linux</h2><p><b>Copy</b> and <b>Cut</b> work between Linux folders inside Linux Archive Explorer. They do not put files onto the Windows clipboard.</p><ol><li>Right-click a Linux item and choose <b>Copy</b> or <b>Cut</b>. For multiple files, check the boxes and click <b>Copy Selected</b> or <b>Cut Selected</b>.</li><li>Navigate to the destination Linux folder.</li><li>Choose <b>Paste Here</b> from the right-click menu, even when you right-click another file. For a particular folder, use <b>Paste Into Folder</b>.</li></ol><p>To create new items, use the visible <b>+ Folder</b>/<b>+ File</b> toolbar controls or the background right-click menu. New File creates an empty file and never overwrites an existing name.</p><p>When a name already exists, a centered dialog offers <b>Replace</b> (files), <b>Keep Both</b>, <b>Skip</b>, or <b>Cancel</b>; copying folders may also offer <b>Merge Folder</b>. Use <b>Apply to remaining</b> only if appropriate for the current batch. Replacing a Linux file saves an eligible protected safety copy.</p><p><b>Cut does not immediately remove the original.</b> The original stays until Paste succeeds. If you cancel, unprocessed items remain. Critical destinations (including /) require typing COPY or MOVE.</p><p>For Windows, use <b>Download / Save to Windows</b> or the separate <b>Transfer</b> window.</p>'},
   search:{title:'Finding Files',html:'<h2>Finding Files</h2><p>Type a name in Search to filter the open Linux folder. To search folders below it, check <b>Subfolders</b> and enter at least two characters. Results show each full containing folder; select <b>Open location</b> to jump to that file or folder. Searches match names, not file contents. Protected application workspaces, virtual filesystems, and other mounted filesystems are not traversed. Large searches stop at safety limits; narrow the search or open a lower folder to continue.</p>'},
-  selecting:{title:'Selecting Files',html:'<h2>Selecting Files and Folders</h2><p>Single-click a selectable row to select it, Ctrl/Command-click to toggle individual items, Shift-click to select a visible range, or use the checkboxes and Select All. Double-click an ordinary folder to open it. Clicking empty file-list space clears the current selection. Selections stay active while you move through different Linux folders until an archive succeeds or you clear them. Selecting a parent folder makes separate child selections unnecessary. Runtime filesystems such as /proc, /sys, /dev and /run are protected from ordinary archive selection.</p>'},
+  selecting:{title:'Selecting Files',html:'<h2>Selecting Files and Folders</h2><p>Single-click a selectable row to select it, Ctrl/Command-click to toggle individual items, Shift-click to select a visible range, or use the checkboxes and Select All. Double-click an ordinary folder to open it. Clicking empty file-list space clears the current selection. Selections stay active while you move through different Linux folders until an archive succeeds or you clear them. Click <b>Review Selected Items</b> to see the selection queue, remove unwanted entries, or use <b>Clear Selection</b>. Click Done to return to the explorer. Selecting a parent folder makes separate child selections unnecessary. Runtime filesystems such as /proc, /sys, /dev and /run are protected from ordinary archive selection.</p>'},
   transfer:{title:'Windows ↔ Linux Transfer',html:'<h2>Windows ↔ Linux Transfer</h2><p><b>Direct Windows folder browsing and Windows-side file management require a secure browser context (normally trusted HTTPS).</b> Plain LAN HTTP can still use Windows → Linux drag/drop/paste and Linux → Windows browser downloads, but those fallbacks do not provide full Windows-pane management.</p><p>Select <b>Transfer ⇄</b> for a two-pane Linux/Windows transfer view. <b>Double-click a folder</b> (or select it and press Enter) to open it. Drag files and folders directly between panes to copy them; drop onto a folder to copy inside it, or onto the pane for the open folder. For Windows-side writes, first click <b>Choose Folder</b> and grant browser permission. You can also drag files/folders from Windows Explorer anywhere onto the Linux pane or press Ctrl+V. Dropping a Windows file elsewhere in the Transfer dialog is rejected instead of allowing the browser to open the local file.</p><p><b>Right-click inside either Transfer pane</b> for Copy, Cut, Paste, Rename and Delete; Linux also offers Properties. Transfer uses its <b>own clipboard</b>, separate from the main Explorer. Copy/Cut can be pasted Linux→Linux, Linux→Windows, Windows→Linux or Windows→Windows, and cross-pane Paste labels identify the source. Closing Transfer clears this temporary clipboard.</p><p><b>Cut is copy-first.</b> A source is removed only after that entire source item has copied successfully. If any child is skipped, cancelled, blocked or incomplete, that source item remains. Linux actions retain the normal protected recovery and critical-path safeguards. Windows actions stay inside the browser-authorized folder tree.</p><p>When a destination name exists, a centered dialog offers <b>Replace</b>, <b>Keep Both</b>, <b>Skip</b>, or <b>Cancel</b>. Existing folders can offer <b>Merge Folder</b>. The optional <b>Apply to remaining</b> checkbox applies only to that transfer. Files are never silently overwritten.</p><p>Browser security shows only the authorized Windows folder name and relative subfolders, not a full drive-letter path. At the root of that folder, the Windows Up button opens Choose Folder so you can authorize a higher folder; a website cannot navigate outside the selected boundary on its own.</p>'},
   editor:{title:'Viewing / Editing Text Files',html:'<h2>Viewing / Editing Text Files</h2><p>Administrators can browse normal Linux directories and Linux Archive Explorer working directories, then double-click a regular non-archive file or right-click it and choose <b>Open / Edit Text…</b>. This includes ordinary configuration files such as <code>config.ini</code>. The backend verifies UTF-8 text before opening the editor; binary, symlink, oversized and unsupported multi-hard-link targets are refused.</p><p>Before Save, Linux Archive Explorer checks that the file has not changed, creates a protected safety copy under <code>/var/www/linux-archive-explorer/rollback/edits/</code>, preserves file metadata and replaces the file atomically. The safety copy is accessible only by the Linux root account and is not stored in <code>/root</code>. The live <code>config.ini</code> and critical operating-system paths require typing <code>SAVE</code>; ordinary Linux Archive Explorer source/documentation files do not. All saves still receive a protected pre-edit backup. Virtual filesystems such as <code>/proc</code>, <code>/sys</code>, <code>/dev</code> and <code>/run</code> are browse-only and cannot be edited. The editor includes line numbers, search, Review Changes and Review Last Save.</p>'},
   windows:{title:'Saving to Windows',html:'<h2>Saving to Windows</h2><p>For Create Archive, select <b>Windows computer</b> or <b>Both</b>. After creation, click <b>Download to Windows</b> once. Your browser downloads the verified archive and may ask where to save it.</p><p>The separate Transfer window can browse a Windows folder only while Chrome grants permission. If permission expires or Chrome blocks a protected folder, choose another Windows folder or use browser downloads and Windows Explorer Ctrl+V / drag-and-drop. The browser controls where downloads are saved.</p><p><b>Choose your download folder:</b> In Google Chrome, open <b>Settings → Downloads</b> and enable <b>Ask where to save each file before downloading</b>. Chrome will then let you choose the destination folder for each archive download.</p>'},
-  linux:{title:'Saving on Linux',html:'<h2>Saving on Linux</h2><p>Choose a suitable Linux destination. The archive is created in protected staging, verified, SHA-256 hashed internally, then copied atomically to the selected destination. Existing archive names are never silently overwritten.</p><p>Linux Archive Explorer does not create a .sha256 sidecar by default. Use <b>Verify Archive</b> or <b>Copy SHA-256</b> when you need integrity information.</p>'},
+  linux:{title:'Saving on Linux',html:'<h2>Saving on Linux</h2><p>Select <b>Linux machine</b> or <b>Both</b>, click the highlighted <b>Browse</b> button, and choose <b>Use This Folder</b> for the destination. The archive is created in protected staging, verified, SHA-256 hashed internally, then copied atomically to the selected destination. Existing archive names are never silently overwritten.</p><p>Linux Archive Explorer does not create a .sha256 sidecar by default. Use <b>Verify Archive</b> or <b>Copy SHA-256</b> when you need integrity information.</p>'},
   formats:{title:'Archive Formats',html:'<h2>Archive Formats</h2><p><b>.tar.gz</b> is recommended for general Linux backup. <b>.tar.zst</b> is fast, <b>.tar.xz</b> favors smaller archives, and <b>.tar</b> is uncompressed. Tar formats are the best choice when Linux ownership, ACLs, extended attributes, symlinks and sparse-file fidelity matter.</p><p><b>.zip</b> is included for Windows portability and convenience. ZIP restore is supported, but ZIP cannot preserve all Linux metadata with the same fidelity as the tar formats, so it is not the preferred format for system backups.</p>'},
   archives:{title:'Viewing / Managing Archives',html:'<h2>Viewing and Managing Archives</h2><p>Right-click a supported tar or ZIP archive to open/view its contents, verify it, copy its SHA-256, save it to Windows, restore it, view properties, or delete it if your role permits. Delete moves protected items through the application safety path rather than silently overwriting or removing unrelated data.</p>'},
-  restore:{title:'Restoring',html:'<h2>Restoring</h2><p><b>From Windows</b> opens the browser file picker so you can choose an existing Linux Archive Explorer archive saved on this Windows PC, an attached drive, Desktop, Downloads, or another Windows-accessible folder. Supported restore archives are <code>.tar</code>, <code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.zst</code> and <code>.zip</code>. <b>From Linux</b> selects an archive already stored on the Linux machine.</p><p>Every Restore entry point uses the same protected workflow: inspect and verify the archive, preview the original paths, create a safety rollback package, display the restore warning, require deliberate confirmation, restore, then verify the result.</p><p><b>Inspect Archive</b> verifies and previews. After it passes, choose <b>Inspect Again</b> to refresh the preview or <b>Continue to Restore</b> for the safety warning. A failed check shows <b>Retry Inspection</b>. Archives identify the original Linux hostname. When an archive comes from another Linux system, Restore clearly warns about the source and destination and requires typing RESTORE. <b>Restore is never one click.</b> This is true whether Restore starts from the top button, the archive viewer, or the right-click menu. Critical system restores require typing <b>RESTORE</b>. Open <b>Restore History</b> to verify, protect, roll back, or delete a retained safety backup later. Successful unprotected backups have bounded automatic retention; critical or failed-recovery backups are protected.</p>'},
+  restore:{title:'Restoring',html:'<h2>Restoring</h2><p><b>From Windows</b> opens the browser file picker so you can choose an existing Linux Archive Explorer archive saved on this Windows PC, an attached drive, Desktop, Downloads, or another Windows-accessible folder. Supported restore archives are <code>.tar</code>, <code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.zst</code> and <code>.zip</code>. <b>From Linux</b> selects an archive already stored on the Linux machine.</p><p>Every Restore entry point follows three steps: <b>1. Choose</b> an archive and check the highlighted Windows filename or use Browse and select a Linux archive row; <b>2. Inspect</b> the archive without changing files and let inspection finish before changing the selection; <b>3. Review</b> original paths, then Continue to Restore and acknowledge the separate warning. Only after confirmation does LAE create and verify the safety rollback package, restore and verify the result.</p><p><b>Inspect Archive</b> verifies and previews. After it passes, choose <b>Inspect Again</b> to refresh the preview or <b>Continue to Restore</b> for the safety warning. A failed check shows <b>Retry Inspection</b>. Archives identify the original Linux hostname. When an archive comes from another Linux system, Restore clearly warns about the source and destination and requires typing RESTORE. <b>Restore is never one click.</b> This is true whether Restore starts from the top button, the archive viewer, or the right-click menu. Critical system restores require typing <b>RESTORE</b>. A successful <b>Restore Complete</b> result offers <b>Rollback This Restore</b>. A failed operation shows a persistent result with available recovery details; do not assume automatic rollback occurred. If the result is <b>Status Unknown</b>, do not retry until checking Restore History and the operation status. Open <b>Restore History</b> to verify, protect, roll back, or delete a retained safety backup later. Successful unprotected backups have bounded automatic retention; critical or failed-recovery backups are protected.</p>'},
   users:{title:'Users and Roles',html:'<h2>Users and Roles</h2><p>An Administrator has broad filesystem-management access through Linux Archive Explorer, including browsing normal system/application directories, editing regular text/configuration files, creating folders/files, copy/move, rename, Delete, Restore, Settings and user management. Critical operations retain confirmations and recovery safeguards. Virtual filesystems remain browse-only.</p><p>A standard User is intentionally non-mutating: Users can browse, select/create archives, view and verify archives, and download files, but cannot edit, create, rename, move, delete, Restore, or change application/system settings. The installer creates the first Administrator. The current account and last enabled Administrator are protected from unsafe deletion/demotion.</p>'},
   settings:{title:'Settings / Sessions',html:'<h2>Settings and Sessions</h2><p>The Light/Dark theme toggle is always available in the top bar and persists in the browser. Settings contains account and administrative preferences such as session timeout and default archive format.</p><p>Administrators can use <b>Cleanup &amp; Storage</b> to inspect disk use or type RESET to remove eligible temporary and unprotected recovery files. Permanent archives, accounts, configuration and protected recovery are preserved. Automatic cleanup remains active without user action.</p><p>The server enforces the session timeout and the browser also returns to login when the visible session becomes idle, so a sleeping computer does not leave a stale authenticated-looking Explorer screen indefinitely.</p>'},
   cloud:{title:'Cloud / VPS',html:'<h2>Cloud and VPS Use</h2><p>Linux Archive Explorer can run on a supported Linux VPS or cloud VM. Public installations should use HTTPS. If HTTPS terminates at a reverse proxy, configure only that trusted proxy in the installer so forwarded HTTPS headers are not trusted from arbitrary clients.</p>'},
   security:{title:'Security',html:'<h2>Security</h2><p>The web server does not get unrestricted sudo. It can execute only root-owned Linux Archive Explorer helpers through narrow sudoers rules. Helpers validate operations and paths again. Configuration, user credentials and privileged code remain outside the public web directory and are not writable by the web user.</p><p>Operations involving critical Linux paths require stronger confirmations. Restore always has its own mandatory warning and confirmation workflow.</p>'},
   logs:{title:'Logging',html:'<h2>Logging</h2><p>Linux Archive Explorer suppresses only successful high-frequency LAE job-status/SSE and upload/transfer chunk requests from Apache access.log; errors remain logged. If the existing Apache access-log policy already honors the shared suppression flag, LAE uses it unchanged. A conventional simple Debian access-log directive may receive a narrow reversible condition; customized logging that cannot be changed safely causes setup to stop rather than guess. Clean installations use LAE-owned HTTP/HTTPS virtual hosts with the compatible filtered CustomLog, and any enabled stock access.log directive that could still receive LAE requests gets the same narrow reversible condition.</p><p>Uninstall removes only LAE logging integration and preserves unrelated Apache changes. LAE also avoids idle one-second polling and uses Server-Sent Events only while a job is active, with a temporary 3-second status fallback if needed. Its own audit and error logs rotate daily, are capped at 5 MiB, keep two old copies and are not compressed.</p>'},
-  installer:{title:'Installer / Repair',html:'<h2>Installer, Update, Verify and Repair</h2><p>The installer handles first installation, updates, Repair, Verify, Administrator password recovery and destructive Uninstall. Normal setup performs install/update directly with concise progress output; detailed technical checks are shown only with --verify. All operations use an exclusive lock; installation, repair and uninstall refuse while Restore, archive/file operations or recent transfers are active.</p><p>The application uses one directory: /var/www/linux-archive-explorer. Its Git checkout, runtime code and protected data are contained under this tree. Updates verify a protected rollback and preserve account settings, archives and recovery data. Settings &gt; Cleanup &amp; Storage shows disk use and confirms eligible temporary cleanup. Verify checks ownership, permissions, sudoers, Apache/PHP execution, logging, helper access and application health.</p><p><b>--uninstall</b> is the single complete uninstall command. After typing UNINSTALL it permanently removes Linux Archive Explorer code, configuration, accounts, saved archives, logs and recovery data. When a valid first-install ledger exists, it also reverses only packages proven to have been introduced by Linux Archive Explorer and refuses unsafe APT removal; pre-existing/shared packages and unrelated Apache configuration are preserved. Back up important archives outside the app tree first.</p>'},
+  installer:{title:'Installer / Repair',html:'<h2>Installer, Update, Verify and Repair</h2><p>The installer handles first installation, updates, Repair, Verify, Administrator password recovery and destructive Uninstall. Normal setup performs install/update directly with concise progress output; detailed technical checks are shown only with --verify. All operations use an exclusive lock; installation, repair and uninstall refuse while Restore, archive/file operations or recent transfers are active.</p><p>The application uses one directory: /var/www/linux-archive-explorer. Its Git checkout, runtime code and protected data are contained under this tree. Updates verify a protected rollback and preserve account settings, archives and recovery data. Settings &gt; Cleanup &amp; Storage shows disk use and confirms eligible temporary cleanup. Verify checks ownership, permissions, sudoers, Apache/PHP execution, logging, helper access and application health.</p><p><b>--uninstall</b> is the single complete uninstall command. After typing UNINSTALL it permanently removes Linux Archive Explorer code, configuration, accounts, saved archives, logs and recovery data. When a valid first-install ledger exists, it also reverses only packages proven to have been introduced by Linux Archive Explorer and refuses unsafe APT removal; pre-existing/shared packages and unrelated Apache configuration are preserved. External recovery backups under /var/backups/linux-archive-explorer are preserved. New first-install ledgers are not expanded during updates; older mutable ledgers do not authorize automatic package removal. Back up important archives outside the app tree first.</p>'},
   update:{title:'Updates',html:'<h2>Version and Updates</h2><p>The green oval beside the product subtitle shows the Linux machine hostname, also used for suggested archive filenames. Hover over the folder icon at the upper left to see the installed version. When the official repository publishes a newer version, the folder gently brightens and dims; hovering shows the newer version. Click the folder icon to open the GitHub repository.</p><p>Updates are never installed automatically. Download the tested release and use the installer, which creates a protected rollback before updating.</p>'},
   troubleshooting:{title:'Troubleshooting',html:'<h2>Troubleshooting</h2><p>Open Settings → System Information to copy safe diagnostic information. From the Linux command line, installer Verify mode checks ownership, permissions, sudoers, Apache integration, PHP syntax, helper access and application health without exposing passwords or session secrets.</p>'},
 };function buildHelp(){const nav=$('helpNav');nav.innerHTML='';for(const [key,item] of Object.entries(helpSections)){const b=document.createElement('button');b.textContent=item.title;b.dataset.tip=`Open ${item.title} help`;b.onclick=()=>showHelpSection(key);nav.appendChild(b);}showHelpSection('start');}
@@ -2040,8 +2205,37 @@ async function loadSystemInfo(){
 }
 
 function initTooltips(){
-  const tip=$('tooltip');function show(el){if(!$('contextMenu').classList.contains('hidden')&&!el.closest('#contextMenu'))return;const text=el.getAttribute('data-tip');if(!text)return;clearTimeout(tooltipTimer);tooltipTimer=setTimeout(()=>{if(el.closest('.modalbackdrop.hidden'))return;tip.textContent=text;tip.classList.remove('hidden');const r=el.getBoundingClientRect(),tr=tip.getBoundingClientRect();let left=Math.min(window.innerWidth-tr.width-8,Math.max(8,r.left+r.width/2-tr.width/2));let top=r.bottom+8;if(top+tr.height>window.innerHeight-8)top=r.top-tr.height-8;tip.style.left=`${left}px`;tip.style.top=`${Math.max(8,top)}px`;},260);}function hide(){dismissTooltip();}
-  document.addEventListener('mouseover',e=>{const el=e.target.closest('[data-tip]');if(el)show(el);});document.addEventListener('mouseout',e=>{if(e.target.closest('[data-tip]'))hide();});document.addEventListener('focusin',e=>{const el=e.target.closest('[data-tip]');if(el)show(el);});document.addEventListener('focusout',hide);document.addEventListener('touchstart',e=>{const el=e.target.closest('[data-tip]');if(el&&e.touches.length===1){hide();}}, {passive:true});
+  const tip=$('tooltip');
+  const targetFor=node=>node instanceof Element?node.closest('[data-tip]'):null;
+  function show(el,keyboard=false){
+    dismissTooltip();
+    if(!el||(!$('contextMenu').classList.contains('hidden')&&!el.closest('#contextMenu')))return;
+    const text=el.getAttribute('data-tip');if(!text)return;
+    tooltipTimer=setTimeout(()=>{
+      if(!el.isConnected||el.closest('.hidden')||(keyboard&&document.activeElement!==el))return;
+      tip.textContent=text;tip.classList.remove('hidden');
+      const r=el.getBoundingClientRect(),tr=tip.getBoundingClientRect();
+      const left=Math.max(8,Math.min(window.innerWidth-tr.width-8,r.left+r.width/2-tr.width/2));
+      let top=r.bottom+8;if(top+tr.height>window.innerHeight-8)top=r.top-tr.height-8;
+      tip.style.left=`${left}px`;tip.style.top=`${Math.max(8,top)}px`;
+    },260);
+  }
+  document.addEventListener('pointerover',e=>{
+    if(e.pointerType==='touch')return;
+    const el=targetFor(e.target);if(el!==targetFor(e.relatedTarget))show(el);
+  });
+  document.addEventListener('pointerout',e=>{
+    if(targetFor(e.target)!==targetFor(e.relatedTarget))dismissTooltip();
+  });
+  document.addEventListener('focusin',e=>{
+    const el=targetFor(e.target);if(el===e.target&&el.matches(':focus-visible'))show(el,true);
+  });
+  document.addEventListener('focusout',dismissTooltip);
+  document.addEventListener('pointerdown',dismissTooltip,true);
+  document.addEventListener('scroll',dismissTooltip,true);
+  document.addEventListener('keydown',e=>{if(e.key==='Escape')dismissTooltip();});
+  window.addEventListener('blur',dismissTooltip);
+  window.addEventListener('resize',dismissTooltip);
 }
 
 $('backBtn').onclick=()=>{if(state.historyIndex>0){state.historyIndex--;navigate(state.history[state.historyIndex],false);}};
@@ -2052,24 +2246,19 @@ $('searchSubfolders').addEventListener('change',queueSearch);
 $('selectAll').addEventListener('change',()=>{
   const add=$('selectAll').checked;
 
-  for(const e of sortedEntries()){
-    if(!e.selectable)continue;
-    const p=pathJoin(state.currentPath,e.name);
-
-    if(add){
-      addExplorerSelection(p,e);
-    }else{
-      state.selected.delete(p);
-    }
+  const items=sortedEntries();
+  if(add)addExplorerSiblings(items);
+  else for(const e of items){
+    if(e.selectable)state.selected.delete(pathJoin(state.currentPath,e.name));
   }
 
-  renderFiles();
+  syncExplorerSelectionRows();
   updateSelectionUI();
   maybeSuggestName();
 });
 document.querySelectorAll('.filetable th[data-sort]').forEach(th=>th.addEventListener('click',()=>{const key=th.dataset.sort;if(state.sort.key===key)state.sort.direction=state.sort.direction==='asc'?'desc':'asc';else state.sort={key,direction:'asc'};document.querySelectorAll('.sortmark').forEach(x=>x.textContent='');$(`sort-${key}`).textContent=state.sort.direction==='asc'?'▲':'▼';renderFiles();}));
 $('selectionBar').onclick=renderSelectionModal;
-$('clearSelection').onclick=()=>{state.selected.clear();renderFiles();updateSelectionUI();renderSelectionModal();maybeSuggestName();};
+$('clearSelection').onclick=()=>{state.selected.clear();state.selectionClearEpoch++;syncExplorerSelectionRows();updateSelectionUI();renderSelectionModal();maybeSuggestName();};
 $('archiveName').addEventListener('input',()=>{$('archiveName').dataset.edited='1';});
 $('archiveFormat').addEventListener('change',()=>{$('archiveFormat').dataset.userChanged='1';});
 document.querySelectorAll('input[name=destination]').forEach(r=>r.addEventListener('change',updateDestinationUI));
@@ -2082,9 +2271,8 @@ $('downloadBtn').onclick=()=>{if(!state.lastJob||!state.lastJob.windows_requeste
 $('openArchiveBtn').onclick=openArchiveContents;
 
 if($('restoreHeaderBtn'))$('restoreHeaderBtn').onclick=openRestore;
-document.querySelectorAll('[data-close=restoreModal]').forEach(b=>b.addEventListener('click',()=>discardRestoreUpload()));
 document.querySelectorAll('.source-tab').forEach(b=>b.onclick=()=>setRestoreSource(b.dataset.source));
-$('restoreFile').addEventListener('change',()=>{discardRestoreUpload();clearRestoreInspection();$('uploadProgress').classList.add('hidden');$('uploadFill').style.width='0%';$('uploadText').textContent='';const f=$('restoreFile').files[0];$('restoreFileName').textContent=f?`${f.name} — ${formatBytes(f.size)}`:'No file selected';$('inspectRestoreBtn').disabled=!f;});
+$('restoreFile').addEventListener('change',()=>{if(state.restoreInspectionBusy)return;discardRestoreUpload();clearRestoreInspection();$('uploadProgress').classList.add('hidden');$('uploadFill').style.width='0%';$('uploadText').textContent='';const f=$('restoreFile').files[0];showRestoreWindowsFile(f);showRestoreSourceGuidance();});
 $('chooseRestoreLinux').onclick=()=>openLinuxPicker($('restoreLinuxPath').value,'restore-source');
 $('inspectRestoreBtn').onclick=inspectRestore;$('continueRestoreBtn').onclick=openRestoreConfirmation;$('restoreAcknowledge').onchange=updateRestoreConfirm;$('restoreConfirmText').oninput=updateRestoreConfirm;$('confirmRestoreBtn').onclick=queueRestore;
 $('restoreHistoryBtn').onclick=()=>openRestoreHistory().catch(err=>toast(err.message,7000));
@@ -2119,7 +2307,7 @@ if($('archiveRestoreBtn'))$('archiveRestoreBtn').onclick=()=>state.archiveContex
 if($('archiveDeleteBtn'))$('archiveDeleteBtn').onclick=()=>state.archiveContextPath&&openDelete(state.archiveContextPath,baseName(state.archiveContextPath)).catch(err=>toast(err.message,6500));
 
 document.querySelector('.filetable-wrap').addEventListener('contextmenu',ev=>{if(ev.target.closest('tr'))return;ev.preventDefault();showBackgroundContextMenu(ev.clientX,ev.clientY);});
-document.querySelector('.filetable-wrap').addEventListener('click',ev=>{if(ev.target.closest('tr,thead,input,button,a'))return;if(state.selected.size){state.selected.clear();state.selectionAnchor=null;renderFiles();updateSelectionUI();maybeSuggestName();}});
+document.querySelector('.filetable-wrap').addEventListener('click',ev=>{if(ev.target.closest('tr,thead,input,button,a'))return;state.selectionClearEpoch++;if(state.selected.size){state.selected.clear();state.selectionAnchor=null;syncExplorerSelectionRows();updateSelectionUI();maybeSuggestName();}});
 document.querySelector('.filetable-wrap').addEventListener('dragover',ev=>{if(isAdmin()&&ev.dataTransfer&&ev.dataTransfer.types.includes('Files')){ev.preventDefault();document.querySelector('.filetable-wrap').classList.add('dragover');}});
 document.querySelector('.filetable-wrap').addEventListener('dragleave',ev=>{if(!ev.currentTarget.contains(ev.relatedTarget))ev.currentTarget.classList.remove('dragover');});
 document.querySelector('.filetable-wrap').addEventListener('drop',ev=>{const row=ev.target.closest('tr');if(row&&row.classList.contains('drop-target'))return;handleExplorerDrop(ev,state.currentPath).catch(err=>toast(err.message,7000));});

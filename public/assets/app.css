@@ -266,3 +266,71 @@ html[data-theme="dark"] .transferlist.transfer-drop-target{outline-color:#73baff
 html[data-theme="dark"] #chooseLinux svg{
   stroke:#e5edf5;
 }
+
+/* Discoverable archive selection and explicit Restore workflow (M08). */
+.selectionbar{cursor:pointer;height:auto;min-height:42px;flex:0 0 auto;padding:5px 10px;flex-wrap:wrap}
+.selectionbar .selectionhint{display:inline-flex;align-items:center;gap:10px;margin-left:auto;padding:6px 10px;border:1px solid #1b5b99;border-radius:6px;background:#fff;color:#184d83;font-size:14px;font-weight:750;white-space:nowrap}
+.selectionbar:hover .selectionhint{background:#dceeff;text-decoration:underline}
+html[data-theme="dark"] .selectionbar .selectionhint{background:#254d75;border-color:#8ab9e7;color:#fff}
+html[data-theme="dark"] .selectionbar:hover .selectionhint{background:#36618d}
+.selectionbar:focus-visible,#chooseLinux:focus-visible,.uploadbox:focus-within{outline:2px solid #328beb;outline-offset:2px}
+/* Keep native checkbox semantics, including the square indeterminate Select All. */
+.filetable tbody .checkcol input[type=checkbox]{appearance:none;width:18px;height:18px;border:1.5px solid #677c90;border-radius:50%;background:#fff;display:inline-grid;place-content:center;margin:0;vertical-align:middle}
+.filetable tbody .checkcol input[type=checkbox]:checked{background:#1768ca;border-color:#1768ca}
+.filetable tbody .checkcol input[type=checkbox]:checked::before{content:"";width:5px;height:9px;border:solid white;border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+.filetable tbody .checkcol input[type=checkbox]:disabled{opacity:.45;cursor:not-allowed}
+.filetable tbody .checkcol input[type=checkbox]:focus-visible{outline:2px solid #328beb;outline-offset:3px}
+html[data-theme="dark"] .filetable tbody .checkcol input[type=checkbox]{background:#263441;border-color:#91a2b5}
+html[data-theme="dark"] .filetable tbody .checkcol input[type=checkbox]:checked{background:#1768ca;border-color:#77b6ff}
+@media(forced-colors:active){.filetable tbody .checkcol input[type=checkbox]{appearance:auto;display:inline-block}.filetable tbody .checkcol input[type=checkbox]::before{display:none}}
+#linuxRow.pathrow{grid-template-columns:28px 100px minmax(0,1fr) auto}
+#chooseLinux,html[data-theme="dark"] #chooseLinux{width:auto;padding:0 10px;gap:6px;background:#ffda65;color:#392900;border-color:#c69422;font-weight:750;white-space:nowrap}
+#chooseLinux:hover,html[data-theme="dark"] #chooseLinux:hover{background:#ffe58c;border-color:#ad7d13}
+#chooseLinux svg,html[data-theme="dark"] #chooseLinux svg{stroke:#392900;flex-shrink:0}
+.restoremodal{height:auto;max-height:min(780px,92vh)}
+.restoremodal .modalbody{min-height:0}
+.restoremodal .modalfoot{flex-wrap:wrap;flex-shrink:0}
+.restoremodal #restoreStatus{flex:1 1 100%;overflow-wrap:anywhere}
+.restoremodal #restoreStatus:empty{display:none}
+.restore-steps{display:flex;gap:7px;flex-wrap:wrap;margin:0 0 14px}
+.restore-steps span{flex:1 1 auto;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;font-size:13px;color:#45566c;background:#f5f8fb;font-weight:650}
+.restore-steps span[aria-current=step]{background:#deedff;border-color:#3477c6;color:#123f79;font-weight:750}
+html[data-theme="dark"] .restore-steps span{background:#202e3b;border-color:#43566a;color:#c2d1e0}
+html[data-theme="dark"] .restore-steps span[aria-current=step]{background:#234e7a;border-color:#91c5ff;color:#fff}
+.uploadbox{padding:14px;text-align:center;box-sizing:border-box}
+.uploadbox .restore-pick-action{display:inline-block;padding:8px 14px;background:#1768ca;color:#fff;border-radius:6px;font-size:15px}
+.restore-file-card{width:100%;box-sizing:border-box;padding:10px 12px;border:1px solid #cbd5e1;border-radius:7px;background:#eef3f8;display:grid;gap:4px;color:#43556a;text-align:left;overflow-wrap:anywhere}
+.uploadbox .restore-file-card span{font-size:13px;font-weight:750;color:inherit}
+.restore-file-card strong{font-size:15px;line-height:1.4}
+.restore-file-card strong:empty{display:none}
+.restore-file-card.has-file{background:#e8f6eb;border-color:#4b9760;color:#205a31}
+html[data-theme="dark"] .restore-file-card{background:#22313e;border-color:#50657a;color:#dce8f2}
+html[data-theme="dark"] .restore-file-card.has-file{background:#1d4431;border-color:#6bbd85;color:#d9ffe2}
+html[data-theme="dark"] .uploadbox #restoreFileName{color:inherit}
+.restore-next{margin-top:12px;padding:10px 12px;border:1px solid #8db5e7;border-radius:7px;background:#e9f2ff;color:#163e72;font-size:14px;line-height:1.45;font-weight:650}
+html[data-theme="dark"] .restore-next{background:#1b3551;border-color:#638cbd;color:#e3f0ff}
+@media(max-width:850px){.selectionbar .selectionhint{font-size:12px;padding:5px 8px}.restoremodal{height:auto;max-height:94vh}.restore-source-tabs{flex-wrap:wrap}#linuxRow.pathrow{grid-template-columns:26px 92px minmax(0,1fr) auto}}
+@media(max-width:480px){#linuxRow.pathrow{grid-template-columns:26px 1fr auto}#linuxRow .pathinput{grid-column:1/3;grid-row:2}#chooseLinux{grid-column:3;grid-row:2}.restore-steps span{font-size:12px;padding:6px}.restoremodal .modalfoot .modalspacer{display:none}}
+
+/* M09: visible, labelled selection and confirmation targets. Native input semantics remain. */
+.radio{padding:6px 9px;min-height:34px;border:1px solid #a1b2c4;border-radius:7px;cursor:pointer;gap:8px;box-sizing:border-box}
+.radio input,.confirmcheck input,.checksetting input,.conflict-apply input{width:22px;height:22px;flex:0 0 22px;margin:0;accent-color:#1768ca;cursor:pointer}
+.radio:has(input:checked){background:#deedff;border-color:#1768ca;color:#143d70}
+html[data-theme="dark"] .radio{border-color:#687d91;color:#edf3f9}
+html[data-theme="dark"] .radio:has(input:checked){background:#234e7a;border-color:#91c5ff;color:#fff}
+.confirmcheck{border:2px solid #ba811d;background:#fff5db;color:#633b08;padding:12px;border-radius:8px;cursor:pointer;line-height:1.5}
+.confirmcheck:has(input:checked){border-color:#238052;background:#e8f8ed;color:#175b35}
+html[data-theme="dark"] .confirmcheck{background:#453419;color:#fff0c5;border-color:#edb74c}
+html[data-theme="dark"] .confirmcheck:has(input:checked){background:#204733;color:#deffe9;border-color:#76ce94}
+.subfolders-toggle input,.transferpane-head .transfer-selectall input,.transfercheck{width:20px;height:20px;flex-shrink:0;cursor:pointer}
+.subfolders-toggle,.transferpane-head .transfer-selectall,.checksetting,.conflict-apply{cursor:pointer}
+.restore-list-help{font-weight:650;margin:10px 0 6px;color:var(--text)}
+.restore-selected-mark{width:22px;height:22px;box-sizing:border-box;border:2px solid #71859a;border-radius:50%;font-size:0;line-height:1}
+.restore-archive-row.selected .restore-selected-mark{font-size:15px;background:#1768ca;color:#fff;border-color:#1768ca}
+html[data-theme="dark"] .restore-selected-mark{border-color:#a2b6ca}
+html[data-theme="dark"] .restore-archive-row.selected .restore-selected-mark{border-color:#a0ceff}
+.restore-archive-row{cursor:pointer}
+#chooseRestoreLinux.browse-highlight{background:#ffda65;color:#392900;border-color:#bb8c1c;font-weight:750}
+#restoreModal[aria-busy="true"] .restore-archive-row,#restoreModal[aria-busy="true"] .uploadbox{cursor:wait}
+#restoreModal button:disabled{cursor:not-allowed}
+.radio:focus-within,.confirmcheck:focus-within,.restore-archive-row:focus-visible{outline:2px solid #328beb;outline-offset:2px}

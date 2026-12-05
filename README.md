@@ -101,7 +101,8 @@ The main view works similarly to a desktop file manager. The **single compact to
 | Double-click a folder | Open that folder |
 | Back / Forward / Up | Move through browsing history or to a parent folder |
 | Directory path bar | Shows the current Linux directory prominently; select a path component to jump to it |
-| Checkboxes / Select All | Select one, several, or all visible items for archiving or multiple-item file actions |
+| Circular selection controls / Select All | Select one, several, or all visible items for archiving or multiple-item file actions |
+| **Review Selected Items** | Open the selection queue to review or remove items from different folders; Clear Selection empties the queue and Done returns to the explorer |
 | Ctrl+Click / Shift+Click | Add individual items or a range to the selection |
 | Right-click a row | Open available file, archive or folder actions |
 | **+ Folder / + File** | Create a new folder or empty file directly from the main toolbar, even when there is no blank file-list space |
@@ -113,7 +114,7 @@ The main view works similarly to a desktop file manager. The **single compact to
 | **Open location** (search result) | Open the containing directory and highlight the result |
 | Help / tooltips | Explain actions without leaving the application |
 
-**Protected system folders** such as `/dev`, `/proc`, `/sys`, and `/run` remain visible but are greyed out in the left folder tree and the main file list (both Light and Dark themes). They cannot be expanded, opened or selected for archiving through the Explorer; hover to see why. Application-private workspaces have similar protection.
+**Protected system folders** such as `/dev`, `/proc`, `/sys`, and `/run` remain visible but are greyed out in the left folder tree and the main file list (both Light and Dark themes). They cannot be expanded, opened or selected for archiving through the Explorer. File rows and folder-tree browsing do not display repeated hover popups; use available Properties for details. Application-private workspaces have similar protection.
 
 **Search is by filename or folder name, not by file contents.** Recursive search is bounded to protect the machine from excessively large searches; narrow the starting directory if the search reports partial results. It does not follow other mounted filesystems or protected virtual directories.
 
@@ -163,10 +164,10 @@ The editor supports regular UTF-8 text files of up to **5 MiB**. It refuses bina
 ## Creating a backup archive
 
 1. Browse to the files or folders you want to back up and select them.
-2. Select **Create Archive**.
+2. Click **Review Selected Items** to check the queue, remove unwanted selections or clear it and start again. Click **Done** when finished.
 3. Review or change the suggested archive name and choose a format.
-4. Choose where to save it: **Linux**, **Windows**, or **Both**.
-5. Start creation and review the result and verification information.
+4. Choose **Windows computer**, **Linux machine**, or **Both**. For a Linux copy, use the highlighted **Browse** button and **Use This Folder** to choose the destination.
+5. Click **Create Archive** and review the result and verification information.
 
 The machine hostname appears beside the application subtitle in a subtle green oval. The suggested filename automatically uses that same Linux machine **system hostname** (the hostname normally shown by `hostnamectl`), so archives from different computers can be distinguished. For example, backing up Documents on machines named `workstation` and `homeserver` produces different suggested names. You may edit the filename before creating the archive.
 
@@ -188,10 +189,9 @@ When a selected folder contains Linux Archive Explorer itself, the application e
 |---|---|
 | **Linux** | Save a verified permanent archive to the selected Linux directory; `/var/backups/` is suggested where available |
 | **Windows** | Create a verified temporary archive and offer **Download to Windows**; your browser controls where it saves the file |
+| **Both** | Keep a permanent Linux copy and offer a Windows download |
 
 **Choose your Windows download folder:** In Google Chrome, open **Settings → Downloads** and enable **Ask where to save each file before downloading**. Chrome will then let you choose the folder for each archive download instead of automatically saving everything to Downloads.
-
-| **Both** | Keep a permanent Linux copy and offer a Windows download |
 
 After creation, **Open Archive** displays the archive's verified contents without restoring files. For Windows downloads, this preview can remain available after the server removes its temporary copy. **A successful server download does not prove the browser saved the Windows file correctly.** To check your saved copy independently, open **Restore → From Windows**, select the downloaded file and inspect it.
 
@@ -203,13 +203,11 @@ Select a supported archive in the explorer to view its contents, inspect integri
 
 ### Restore from Windows or Linux
 
-1. Choose **Restore** and select **From Windows** or **From Linux**.
-2. Select the archive. For a Windows copy, choose the actual saved file in your browser's file picker.
-3. Choose **Inspect Archive**. Inspection checks the archive's embedded manifest, entries and original Linux paths before permitting a restore.
-4. Review the preview, source hostname and proposed destination paths. Use **Inspect Again** if necessary.
-5. Choose **Continue to Restore** and read the warning.
-6. Confirm the operation. Critical system restores and archives from another hostname require typing `RESTORE`.
-7. The application creates and verifies a pre-restore recovery package, performs the Restore and checks the result.
+1. **Choose an archive:** Open **Restore** and select **From Windows** or **From Linux**. On Windows, use **Choose Archive from Windows…** and check the highlighted selected filename. On Linux, use the highlighted **Browse** button to locate the folder, then select the archive row.
+2. **Inspect:** Click **Inspect Archive**. Inspection checks the embedded manifest, entries and original Linux paths without restoring files. Let inspection finish before changing the selection or closing Restore. Use **Inspect Again** if necessary.
+3. **Review and confirm:** Review the archive, source hostname and original destination paths; click **Continue to Restore** and acknowledge the separate warning. Critical system restores and archives from another hostname require typing `RESTORE`.
+
+After confirmation, LAE creates and verifies the pre-restore recovery package, performs Restore and checks the result. **Restore Complete** shows the recovery package and offers **Rollback This Restore**; Restore History also provides eligible retained recovery packages. A failure displays a persistent result with the available recovery information. Do not assume an automatic rollback occurred. If the result is **Status Unknown**, do not retry until you check Restore History and the actual operation status.
 
 The manifest records the source machine identity and operating-system information. If an archive came from **another Linux computer**, the application warns you: restoring it will write its original absolute paths **on the current computer**. It does not automatically translate those paths. Check them before proceeding.
 
@@ -384,11 +382,11 @@ cd /var/www/linux-archive-explorer
 sudo ./setup_linux_archive_explorer.sh --uninstall
 ```
 
-Type `UNINSTALL` exactly when prompted. Cancelling leaves the application intact. A successful uninstall removes Linux Archive Explorer's application tree plus LAE-owned Apache, sudoers, systemd and logrotate integration, including obsolete installer remnants from earlier releases. When a valid first-install ledger exists, packages/services proven to have been introduced by LAE are reversed only when APT and web-stack safety checks show they are safe to remove; Apache/PHP are preserved if they pre-existed or another application/configuration uses them. Unrelated Apache configuration and custom logging filters are preserved. There is one uninstall mode; no separate clean/purge mode is required.
+Type `UNINSTALL` exactly when prompted. Cancelling leaves the application intact. A successful uninstall removes Linux Archive Explorer's application tree plus LAE-owned Apache, sudoers, systemd and logrotate integration, including obsolete installer remnants from earlier releases. When a valid first-install ledger exists, packages/services proven to have been introduced by LAE are reversed only when APT and web-stack safety checks show they are safe to remove; Apache/PHP are preserved if they pre-existed or another application/configuration uses them. Unrelated Apache configuration and custom logging filters are preserved. External recovery backups under `/var/backups/linux-archive-explorer` are deliberately preserved. New first-install package ledgers are recorded once and are not expanded by updates or repairs. Older ledgers may include unrelated packages installed later, so automatic package reversal is skipped for those installations; review remaining packages separately. There is one uninstall mode; no separate clean/purge mode is required.
 
 ## Folder sizes
 
-For fast browsing, folder entries show `—` in the Size column. Hover over the dash for guidance. Right-click a folder and select **Properties** to calculate its total size on demand. Large folders may show a partial estimate; protected virtual filesystems are not recursively scanned.
+For fast browsing, folder entries show `—` in the Size column. Right-click a folder and select **Properties** to calculate its total size on demand. Large folders may show a partial estimate; protected virtual filesystems are not recursively scanned.
 
 ## License
 

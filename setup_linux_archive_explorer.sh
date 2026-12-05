@@ -49,6 +49,7 @@ ACTION="${1:-}"
 ORIGINAL_ARGS=("$@")
 SCRIPT_PATH="$SOURCE_DIR/$(basename -- "${BASH_SOURCE[0]}")"
 FRESH=0
+INSTALL_STATE_CAPTURE=0
 MODIFIED=0
 OLD_CURRENT=""
 BACKUP_TAR=""
@@ -268,7 +269,7 @@ Usage (run from $APP_ROOT):
   sudo ./setup_linux_archive_explorer.sh --help           Display usage
 
 Normal installation/updating preserves existing configuration, accounts, archives and recovery data.
-Uninstall permanently deletes the full application directory and its stored data. When a valid first-install ledger exists, only packages proven to have been introduced by Linux Archive Explorer are considered for safe reversal. Apache/PHP are removed only when LAE introduced the web stack and no other web application/configuration is detected; otherwise shared or pre-existing packages are preserved.
+Uninstall permanently deletes the full application directory and its stored data. External recovery backups under /var/backups/linux-archive-explorer are preserved. When a valid frozen first-install ledger exists, only packages proven to have been introduced by Linux Archive Explorer are considered for safe reversal. Older mutable ledgers are not trusted for automatic package removal. Apache/PHP are removed only when LAE introduced the web stack and no other web application/configuration is detected; otherwise shared or pre-existing packages are preserved.
 EOF
 }
 
@@ -308,61 +309,86 @@ detect_platform(){
 }
 
 init_install_state(){
-  # install.sh normally creates this before bootstrap packages are installed.
-  # Direct fresh setup still records a conservative baseline, but never claims
-  # /var/www itself was absent before a source checkout already placed here.
+  # Only a new first-install transaction may establish package provenance.
+  # Existing or interrupted-install ledgers are never reconstructed from a
+  # later package inventory (which could include unrelated packages).
   [[ $FRESH -eq 1 ]] || return 0
-  install -d -o root -g root -m 0700 "$INSTALL_STATE_DIR"
-  if [[ ! -f "$INSTALL_STATE_PRE" ]]; then
-    dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | LC_ALL=C sort -u > "$INSTALL_STATE_PRE"
-    chmod 0600 "$INSTALL_STATE_PRE"
-  fi
-  if [[ ! -f "$INSTALL_STATE_META" ]]; then
-    local apache_preinstalled=0 apache_was_active=0
-    dpkg-query -W -f='${Status}' apache2 2>/dev/null | grep -qx 'install ok installed' && apache_preinstalled=1 || true
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
-      systemctl is-active --quiet apache2 2>/dev/null && apache_was_active=1 || true
-    elif pgrep -x apache2 >/dev/null 2>&1; then
-      apache_was_active=1
+  if [[ -e "$INSTALL_STATE_DIR" || -L "$INSTALL_STATE_DIR" ]]; then
+    if [[ "${LAE_BOOTSTRAP_STATE_CREATED:-0}" == "1" && ! -L "$INSTALL_STATE_DIR" &&
+          -f "$INSTALL_STATE_PRE" && ! -L "$INSTALL_STATE_PRE" &&
+          -f "$INSTALL_STATE_META" && ! -L "$INSTALL_STATE_META" &&
+          ! -e "$INSTALL_STATE_ADDED" && ! -L "$INSTALL_STATE_ADDED" ]] &&
+       grep -qx 'LAE_INSTALL_STATE_VERSION=2' "$INSTALL_STATE_META" &&
+       grep -qx 'CREATED_BY=install.sh' "$INSTALL_STATE_META"; then
+      INSTALL_STATE_CAPTURE=1
     fi
-    {
-      printf 'LAE_INSTALL_STATE_VERSION=1\n'
-      printf 'VAR_WWW_PREEXISTED=1\n'
-      printf 'APACHE_PREINSTALLED=%s\n' "$apache_preinstalled"
-      printf 'APACHE_WAS_ACTIVE=%s\n' "$apache_was_active"
-      printf 'CREATED_BY=setup_linux_archive_explorer.sh\n'
-    } > "$INSTALL_STATE_META"
-    chmod 0600 "$INSTALL_STATE_META"
+    return 0
   fi
+  mkdir -m 0700 -- "$INSTALL_STATE_DIR"
+  dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | LC_ALL=C sort -u > "$INSTALL_STATE_PRE"
+  chmod 0600 "$INSTALL_STATE_PRE"
+  local apache_preinstalled=0 apache_was_active=0
+  dpkg-query -W -f='${Status}' apache2 2>/dev/null | grep -qx 'install ok installed' && apache_preinstalled=1 || true
+  if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+    systemctl is-active --quiet apache2 2>/dev/null && apache_was_active=1 || true
+  elif pgrep -x apache2 >/dev/null 2>&1; then
+    apache_was_active=1
+  fi
+  {
+    printf 'LAE_INSTALL_STATE_VERSION=2\n'
+    printf 'VAR_WWW_PREEXISTED=1\n'
+    printf 'APACHE_PREINSTALLED=%s\n' "$apache_preinstalled"
+    printf 'APACHE_WAS_ACTIVE=%s\n' "$apache_was_active"
+    printf 'CREATED_BY=setup_linux_archive_explorer.sh\n'
+  } > "$INSTALL_STATE_META"
+  chmod 0600 "$INSTALL_STATE_META"
+  INSTALL_STATE_CAPTURE=1
 }
 
 finalize_install_state(){
-  [[ -f "$INSTALL_STATE_PRE" ]] || return 0
-  local now
-  now="$(mktemp)"
-  dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | LC_ALL=C sort -u > "$now"
-  LC_ALL=C comm -13 <(LC_ALL=C sort -u "$INSTALL_STATE_PRE") <(LC_ALL=C sort -u "$now") > "$INSTALL_STATE_ADDED"
+  [[ $FRESH -eq 1 && $INSTALL_STATE_CAPTURE -eq 1 ]] || return 0
+  [[ -f "$INSTALL_STATE_PRE" && ! -L "$INSTALL_STATE_PRE" ]] || die "First-install package baseline is missing."
+  [[ ! -e "$INSTALL_STATE_ADDED" && ! -L "$INSTALL_STATE_ADDED" ]] || die "Refusing to replace existing first-install package ledger."
+  local now added
+  now="$(mktemp "$INSTALL_STATE_DIR/.packages-now.XXXXXX")"
+  added="$(mktemp "$INSTALL_STATE_DIR/.packages-added.XXXXXX")"
+  if ! dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | LC_ALL=C sort -u > "$now" ||
+     ! LC_ALL=C comm -13 "$INSTALL_STATE_PRE" "$now" > "$added"; then
+    rm -f -- "$now" "$added"
+    die "Could not record first-install package provenance."
+  fi
   rm -f -- "$now"
-  chmod 0600 "$INSTALL_STATE_ADDED"
+  chmod 0600 "$added"
+  # No-clobber publication: never replace an earlier ownership record.
+  if ! ln -T -- "$added" "$INSTALL_STATE_ADDED"; then
+    rm -f -- "$added"
+    die "Could not publish first-install package ledger without overwriting existing state."
+  fi
+  rm -f -- "$added"
 }
 
 prepare_clean_uninstall(){
   CLEAN_PACKAGES=()
+  CLEAN_LEDGER_VALID=0
   CLEAN_VAR_WWW=1
   CLEAN_APACHE_PREINSTALLED=1
   CLEAN_APACHE_WAS_ACTIVE=1
   CLEAN_PRESERVE_WEB=1
   # Older/existing installations may not have a complete first-install ledger.
   # In that case uninstall still removes LAE, but package reversal is skipped.
-  [[ -f "$INSTALL_STATE_META" && -f "$INSTALL_STATE_ADDED" ]] || return 0
+  [[ -f "$INSTALL_STATE_META" && -f "$INSTALL_STATE_ADDED" ]] || { warn 'No complete first-install package ledger; automatic package reversal is skipped.'; return 0; }
   # shellcheck disable=SC1090
   . "$INSTALL_STATE_META"
-  [[ "${LAE_INSTALL_STATE_VERSION:-}" == "1" ]] || die "Unsupported install-state ledger; refusing package removal."
+  case "${LAE_INSTALL_STATE_VERSION:-}" in
+    2) CLEAN_LEDGER_VALID=1 ;; # Recorded once, by a successful new first-install transaction.
+    1) warn 'Legacy package ledger may include packages added after installation; automatic package reversal is skipped. LAE files and integration can still be removed.'; return 0 ;;
+    *) warn 'Unrecognized package ledger; automatic package reversal is skipped.'; return 0 ;;
+  esac
   local preserve_web=1 p
   if [[ "${APACHE_PREINSTALLED:-1}" == "0" ]] && ! web_stack_has_other_users; then preserve_web=0; fi
   mapfile -t CLEAN_PACKAGES < <(while IFS= read -r p; do
     if [[ "$preserve_web" == "1" ]]; then
-      case "$p" in apache2|apache2-*|php|php-*|libapache2-mod-php*|openssl) continue ;; esac
+      case "${p%%:*}" in apache2|apache2-*|php|php-*|php[0-9]*|libapache2-mod-php*|openssl) continue ;; esac
     fi
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -qx 'install ok installed' && printf '%s\n' "$p" || true
   done < "$INSTALL_STATE_ADDED")
@@ -402,27 +428,18 @@ finish_clean_uninstall(){
   # Do not stop a preserved Apache service during uninstall. Another application
   # may have started using it after LAE was installed.
   #
-  # A GitHub checkout may have required creating /var/www before setup began, so
-  # VAR_WWW_PREEXISTED can legitimately be 1 even when the machine had no web
-  # root before the LAE checkout. When LAE introduced Apache and no other web
-  # application now claims the stack, reclaim /var/www only if it contains
-  # nothing except Debian Apache's untouched stock document root. This is safe
-  # for both bootstrap installs and clone-then-setup installs, and it never
-  # removes user web content.
+  # Debian Apache's purge script already checks the stock index.html digest.
+  # Never unlink a document-root file just because its name looks stock.
   if [[ "$CLEAN_PRESERVE_WEB" == "0" && -d /var/www ]]; then
-    if [[ -d /var/www/html ]] && ! find /var/www -mindepth 1 \
-        ! -path /var/www/html ! -path /var/www/html/index.html -print -quit 2>/dev/null | grep -q .; then
-      rm -f -- /var/www/html/index.html 2>/dev/null || true
-      rmdir /var/www/html 2>/dev/null || true
-    fi
-    if ! find /var/www -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
-      rmdir /var/www 2>/dev/null || true
-    fi
+    rmdir /var/www/html 2>/dev/null || true
+    rmdir /var/www 2>/dev/null || true
   fi
   rm -rf -- "$INSTALL_STATE_DIR"
-  # Complete uninstall includes safe proven footprint reversal. Installer-created
-  # external backup storage is LAE-owned state and must not remain behind.
-  rm -rf -- /var/backups/linux-archive-explorer
+  # External recovery archives are not disposable application state. They
+  # may contain the administrator's only independent recovery point.
+  if [[ -e /var/backups/linux-archive-explorer || -L /var/backups/linux-archive-explorer ]]; then
+    printf '[OK] External recovery backups preserved: /var/backups/linux-archive-explorer\n'
+  fi
 }
 
 file_tree_fingerprint(){
@@ -1411,12 +1428,13 @@ uninstall_app(){
   echo
   echo "WARNING: UNINSTALL permanently removes Linux Archive Explorer application files, configuration, accounts, archives, jobs, logs and rollback/recovery data."
   echo "Only packages proven by the first-install ledger to have been introduced by Linux Archive Explorer are eligible for safe reversal; pre-existing/shared packages and unrelated Apache configuration are preserved."
-  prepare_clean_uninstall
+  echo "External recovery backups under /var/backups/linux-archive-explorer are preserved."
   if [[ -n "${LAE_UNINSTALL_CONFIRM:-}" ]]; then answer="$LAE_UNINSTALL_CONFIRM"; else
     [[ -t 0 ]] || die "Interactive confirmation required: run from a terminal or set LAE_UNINSTALL_CONFIRM=UNINSTALL for controlled testing."
     read -r -p 'Type UNINSTALL to permanently remove all Linux Archive Explorer data: ' answer
   fi
   [[ "$answer" == "UNINSTALL" ]] || { echo 'Cancelled without changes.'; return 0; }
+  prepare_clean_uninstall
   restore_apache_access_log_patches
   a2disconf linux-archive-explorer >/dev/null 2>&1 || true
   a2dissite linux-archive-explorer-ssl >/dev/null 2>&1 || true
@@ -1439,7 +1457,11 @@ uninstall_app(){
   printf '\n[OK] Linux Archive Explorer completely removed.\n'
   printf '[OK] Removed application code, configuration, accounts, archives, jobs, logs and recovery data.\n'
   finish_clean_uninstall
-  printf '[OK] First-install package footprint was reversed only where safely proven by the install-state ledger.\n'
+  if [[ $CLEAN_LEDGER_VALID -eq 1 ]]; then
+    printf '[OK] First-install package footprint was reversed only where safely proven by the install-state ledger.\n'
+  else
+    printf '[OK] No automatic package reversal attempted; package provenance is not proven.\n'
+  fi
 }
 
 
@@ -1555,7 +1577,7 @@ install_or_update(){
   fi
   printf 'Please wait while setup completes. Do not interrupt.\n'
   init_install_state
-  ensure_packages; [[ $FRESH -eq 1 ]] && record_web_baseline_after_bootstrap || true; check_source
+  ensure_packages; [[ $INSTALL_STATE_CAPTURE -eq 1 ]] && record_web_baseline_after_bootstrap || true; check_source
   check_install_collisions
   if [[ $FRESH -eq 1 ]]; then
     # Collect/validate all interactive first-run choices before creating the

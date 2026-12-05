@@ -18,10 +18,14 @@ STATE_META="$STATE_DIR/install-state.env"
 STATE_PRE="$STATE_DIR/packages-before.txt"
 BOOTSTRAP_OK=0
 APP_CREATED=0
+STATE_CREATED=0
 VAR_WWW_PREEXISTED=0
 APACHE_PREINSTALLED=0
 APACHE_WAS_ACTIVE=0
 APACHE_WAS_ENABLED=0
+# Refuse duplicates before registering any rollback or touching state.
+[[ ! -e "$APP" && ! -L "$APP" ]] || { echo 'ERROR: Application directory already exists. Use the update instructions.' >&2; exit 1; }
+[[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]] || { echo 'ERROR: Existing LAE install state must be reviewed before a new bootstrap.' >&2; exit 1; }
 [[ -e /var/www ]] && VAR_WWW_PREEXISTED=1
 
 dpkg-query -W -f='${Status}' apache2 2>/dev/null | grep -qx 'install ok installed' && APACHE_PREINSTALLED=1 || true
@@ -34,7 +38,7 @@ fi
 
 rollback_bootstrap(){
   local rc=$?
-  [[ $BOOTSTRAP_OK -eq 1 || $rc -eq 0 ]] && return 0
+  [[ $BOOTSTRAP_OK -eq 1 || $rc -eq 0 || $STATE_CREATED -ne 1 ]] && return 0
   echo >&2
   echo 'Linux Archive Explorer first installation failed; attempting guarded rollback.' >&2
   if [[ $APP_CREATED -eq 1 && -e "$APP" ]]; then
@@ -69,27 +73,22 @@ rollback_bootstrap(){
     rm -f -- "$now" "$added" "$sim"
   fi
   if [[ $VAR_WWW_PREEXISTED -eq 0 && -d /var/www ]]; then
-    # A fresh Debian Apache install creates only /var/www/html/index.html.
-    # Remove that stock bootstrap web-root directory only if nothing else appeared.
-    if [[ -d /var/www/html ]] && ! find /var/www -mindepth 1 \
-        ! -path /var/www/html ! -path /var/www/html/index.html -print -quit 2>/dev/null | grep -q .; then
-      rm -f -- /var/www/html/index.html 2>/dev/null || true
-      rmdir /var/www/html 2>/dev/null || true
-    fi
+    # Apache's own purge handles the stock index; retain any remaining file.
+    rmdir /var/www/html 2>/dev/null || true
     rmdir /var/www 2>/dev/null || true
   fi
   rm -rf -- "$STATE_DIR" 2>/dev/null || true
   echo 'Guarded rollback completed as far as safely possible.' >&2
   return "$rc"
 }
+# Atomic ownership claim; a concurrent or existing directory is never reused.
+mkdir -m 0700 -- "$STATE_DIR"
+STATE_CREATED=1
 trap rollback_bootstrap EXIT
-
-[[ ! -e "$APP" && ! -L "$APP" ]] || { echo 'ERROR: Application directory already exists. Use the update instructions.' >&2; exit 1; }
-install -d -o root -g root -m 0700 "$STATE_DIR"
 dpkg-query -W -f='${binary:Package}\n' 2>/dev/null | LC_ALL=C sort -u > "$STATE_PRE"
 chmod 0600 "$STATE_PRE"
 {
-  printf 'LAE_INSTALL_STATE_VERSION=1\n'
+  printf 'LAE_INSTALL_STATE_VERSION=2\n'
   printf 'VAR_WWW_PREEXISTED=%s\n' "$VAR_WWW_PREEXISTED"
   printf 'APACHE_PREINSTALLED=%s\n' "$APACHE_PREINSTALLED"
   printf 'APACHE_WAS_ACTIVE=%s\n' "$APACHE_WAS_ACTIVE"
@@ -144,9 +143,9 @@ APP_CREATED=1
 # to the controlling terminal so the Administrator password can be entered in
 # the same public one-command install without putting a password in a script.
 if ( : </dev/tty ) 2>/dev/null; then
-  bash "$APP/setup_linux_archive_explorer.sh" </dev/tty
+  LAE_BOOTSTRAP_STATE_CREATED=1 bash "$APP/setup_linux_archive_explorer.sh" </dev/tty
 else
-  bash "$APP/setup_linux_archive_explorer.sh"
+  LAE_BOOTSTRAP_STATE_CREATED=1 bash "$APP/setup_linux_archive_explorer.sh"
 fi
 BOOTSTRAP_OK=1
 trap - EXIT

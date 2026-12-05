@@ -62,6 +62,22 @@ try {
         $_SESSION['lae_jobs'][$data['job_id']] = time();
         lae_json(['ok'=>true]+$data,202);
     }
+    if ($action === 'stage-download-batch') {
+        $data = lae_helper('archive','stage-download-batch',['paths'=>$in['paths']??null]);
+        foreach ($data['items'] as $item) {
+            if (!empty($item['ok'])) $_SESSION['lae_jobs'][$item['job_id']] = time();
+        }
+        lae_json(['ok'=>true]+$data,202);
+    }
+    if ($action === 'release-download-batch') {
+        $ids = $in['job_ids']??null;
+        if (!is_array($ids) || count($ids)<1 || count($ids)>16) throw new RuntimeException('Invalid transfer batch.');
+        foreach ($ids as $id) {
+            if (!is_string($id) || !lae_valid_job_id($id) || empty($_SESSION['lae_jobs'][$id])) throw new RuntimeException('Transfer job is not associated with this login session.');
+        }
+        $data = lae_helper('archive','release-download-batch',['job_ids'=>$ids]);
+        lae_json(['ok'=>true]+$data);
+    }
     if ($action === 'mkdir') {
         lae_require_admin();
         $data=lae_helper('archive','make-directory',[

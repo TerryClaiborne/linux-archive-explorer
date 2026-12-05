@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE))
 from common import (  # noqa: E402
     ARCHIVES, CFG, CONFIG_LOAD_ERROR, FORMATS, JOBS, KNOWN_SUFFIXES, LOGS, PRODUCT, RECOVERY, ROOT, ROLLBACK, STAGING, UPLOADS, WEB_GID,
     absolute_member, app_error, atomic_json, audit, config_path, disk_free, emit, ensure_runtime_dirs,
-    fsync_copy, is_critical, is_internal_runtime, is_pseudo, job_path, list_archive_members, load_job, new_job,
+    extract_manifest, fsync_copy, is_critical, is_internal_runtime, is_pseudo, job_path, list_archive_members, load_job, new_job,
     os_release, owner_names, public_system_info, read_request, safe_archive_name, save_job, set_job,
     sha256_file, under, validate_abs, validate_member_name, write_log,
 )
@@ -298,11 +298,22 @@ def dedupe_sources(raw_paths: Any) -> list[str]:
     if len(raw_paths) > 5000:
         raise ValueError("too many separately selected items")
     candidates = sorted({validate_source(p) for p in raw_paths}, key=lambda p: (p.count("/"), p))
+    # Candidates are normalized absolute paths, sorted with parents before
+    # descendants. Look up only actual ancestors instead of comparing every
+    # previously retained sibling. Preserve the original ordering and the
+    # prefix semantics of under() for canonical Linux paths.
     out: list[str] = []
+    retained: set[str] = set()
     for path in candidates:
-        if any(path == parent or under(path, parent) for parent in out):
+        if path in retained or "/" in retained:
+            continue
+        ancestor = path.rpartition("/")[0]
+        while ancestor and ancestor not in retained:
+            ancestor = ancestor.rpartition("/")[0]
+        if ancestor:
             continue
         out.append(path)
+        retained.add(path)
     return out
 
 
@@ -472,7 +483,7 @@ def _verify_archive(path: str, fmt: str) -> None:
         raise RuntimeError((verify.stderr or "archive verification failed").strip())
 
 
-def _verify_restore_compatibility(job_id: str) -> None:
+def _verify_restore_compatibility(job_id: str) -> dict[str, Any]:
     """Fail archive creation if the Restore engine would reject its manifest or members."""
     proc = subprocess.run(
         ["/usr/bin/python3", str(HERE / "restore-helper.py")],
@@ -485,6 +496,10 @@ def _verify_restore_compatibility(job_id: str) -> None:
         raise RuntimeError("Restore compatibility verification did not return a valid result") from exc
     if proc.returncode or report.get("ok") is not True or not report.get("restore_compatible"):
         raise RuntimeError("Created archive failed Restore compatibility check: " + str(report.get("error", "verification failed")))
+    preview = report.get("creation_preview")
+    if not isinstance(preview, dict) or not isinstance(preview.get("entries"), list) or not isinstance(preview.get("truncated"), bool):
+        raise RuntimeError("Restore compatibility verification returned an invalid creation preview")
+    return preview
 
 
 def action_queue_archive(req: dict[str, Any]) -> dict[str, Any]:
@@ -575,9 +590,14 @@ def run_archive_job(job_id: str) -> None:
             elif proc.returncode != 0:
                 raise RuntimeError((proc.stderr or "GNU tar failed").strip())
         set_job(job, "verifying", "Verifying archive readability and calculating SHA-256.")
-        _verify_archive(out, fmt)
+        # ZIP needs its separate per-member CRC check. For TAR, the Restore
+        # compatibility validator already performs a complete GNU tar listing
+        # (with stricter path checks), plus manifest and logical-size validation.
+        # Avoid an identical extra read/decompression of every TAR archive.
+        if fmt == "zip":
+            _verify_archive(out, fmt)
         os.replace(out, final_stage)
-        _verify_restore_compatibility(job_id)
+        creation_preview = _verify_restore_compatibility(job_id)
         os.chown(final_stage, 0, WEB_GID)
         os.chmod(final_stage, 0o640)
         digest = sha256_file(final_stage)
@@ -591,16 +611,10 @@ def run_archive_job(job_id: str) -> None:
             if os.path.lexists(linux_path):
                 raise RuntimeError("destination archive appeared while the job was running; refusing to overwrite it")
             require_space(destination, size, "permanent Linux archive copy")
-            fsync_copy(final_stage, linux_path)
-            if sha256_file(linux_path) != digest:
-                try:
-                    os.unlink(linux_path)
-                except OSError:
-                    pass
-                raise RuntimeError("Linux destination copy failed SHA-256 verification")
+            fsync_copy(final_stage, linux_path, expected_sha256=digest, no_replace=True)
         status = "warning" if warning else "completed"
         message = "Archive created and verified." if not warning else "Archive created and verified, but GNU tar reported a live-file warning."
-        set_job(job, status, message, staged_path=final_stage, linux_path=linux_path, sha256=digest, size_bytes=size, warning=warning, format_notice=format_notice)
+        set_job(job, status, message, staged_path=final_stage, linux_path=linux_path, sha256=digest, size_bytes=size, warning=warning, format_notice=format_notice, creation_preview=creation_preview)
         # Linux-only jobs already have an independently hash-verified permanent
         # copy; there is no Windows download to serve. Release staging now.
         if linux_path and not job.get("windows_requested"):
@@ -642,8 +656,16 @@ def action_list_archive(req: dict[str, Any]) -> dict[str, Any]:
     job = load_job(job_id)
     if job.get("kind") != "archive" or job.get("status") not in ("completed", "warning"):
         raise ValueError("archive is not ready")
-    path = _job_archive_path(job)
     limit = max(1, min(int(req.get("limit", 5000)), 20000))
+    # This endpoint serves the creation-time listing for a completed job, not
+    # a fresh integrity check of a potentially modified saved archive. Existing
+    # archive Info/Verify/Restore continue to read and check the actual file.
+    preview = job.get("creation_preview")
+    if isinstance(preview, dict) and isinstance(preview.get("entries"), list) and isinstance(preview.get("truncated"), bool):
+        entries = preview["entries"]
+        return {"entries": entries[:limit], "truncated": preview["truncated"] or len(entries) > limit}
+    # Older jobs have no creation-time preview: retain their existing behavior.
+    path = _job_archive_path(job)
     members, truncated = list_archive_members(path, limit=limit)
     return {"entries": members, "truncated": truncated}
 
@@ -1030,9 +1052,8 @@ def action_archive_file(req: dict[str, Any]) -> dict[str, Any]:
                     if bad is not None: raise ValueError(f"ZIP CRC verification failed at {bad}")
             except zipfile.BadZipFile as exc:
                 raise ValueError("ZIP archive is invalid") from exc
-        else:
-            proc = subprocess.run(["/usr/bin/tar", "--list", "--file", path], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, errors="replace")
-            if proc.returncode != 0: raise ValueError((proc.stderr or "archive verification failed").strip())
+        # list_archive_members already completed the GNU tar listing and checked
+        # its exit status. Repeating it does not add a different integrity check.
         audit("archive.verified", path=path, sha256=digest)
     return {
         "path": path, "name": os.path.basename(path), "size_bytes": os.path.getsize(path),
@@ -1043,19 +1064,88 @@ def action_archive_file(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def action_stage_download(req: dict[str, Any]) -> dict[str, Any]:
-    path = _validate_manage_path(req.get("path"))
+DOWNLOAD_BATCH_MAX_FILES = 16
+DOWNLOAD_BATCH_MAX_FILE_BYTES = 512 * 1024
+
+
+def _stage_download(path_value: Any, *, batch: bool = False) -> dict[str, Any]:
+    path = _validate_manage_path(path_value)
+    real = os.path.realpath(path)
+    if is_pseudo(real) or is_internal_runtime(path) or is_internal_runtime(real):
+        raise ValueError("protected runtime path cannot be downloaded")
     st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
         raise ValueError("direct Windows transfer currently requires a regular file; use Create Archive for folders")
-    job = new_job("download", filename=os.path.basename(path), source_path=path)
-    staged = os.path.join(STAGING, f"{job['id']}-{os.path.basename(path)}")
-    fsync_copy(path, staged)
-    os.chown(staged, 0, WEB_GID); os.chmod(staged, 0o640)
-    digest = sha256_file(staged)
-    set_job(job, "completed", "File prepared for transfer.", staged_path=staged, sha256=digest, size_bytes=os.path.getsize(staged))
-    audit("transfer.download_staged", job_id=job["id"], source=path, size_bytes=os.path.getsize(staged))
-    return {"job_id": job["id"], "filename": os.path.basename(path), "sha256": digest, "size_bytes": os.path.getsize(staged)}
+    if batch and st.st_size > DOWNLOAD_BATCH_MAX_FILE_BYTES:
+        raise ValueError("file exceeds the small-file transfer batch limit; refresh the folder and retry")
+    require_space(STAGING, st.st_size, "file download staging")
+    # Pin the opened regular file. Bound the copy to the observed size and
+    # reject changes during staging, including growth beyond a batch limit.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    job = None
+    staged = None
+    created = False
+    try:
+        with os.fdopen(fd, "rb") as inf:
+            fd = -1
+            before = os.fstat(inf.fileno())
+            if not stat.S_ISREG(before.st_mode) or (before.st_dev, before.st_ino, before.st_size) != (st.st_dev, st.st_ino, st.st_size):
+                raise ValueError("source file changed before download staging")
+            job = new_job("download", filename=os.path.basename(path), source_path=path, batch_transfer=batch)
+            staged = os.path.join(STAGING, f"{job['id']}-{os.path.basename(path)}")
+            with os.fdopen(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as outf:
+                created = True
+                os.fchmod(outf.fileno(), 0o640)
+                os.fchown(outf.fileno(), 0, WEB_GID)
+                remaining = before.st_size
+                while remaining:
+                    block = inf.read(min(1024 * 1024, remaining))
+                    if not block:
+                        raise ValueError("source file became shorter during staging")
+                    outf.write(block)
+                    remaining -= len(block)
+                after = os.fstat(inf.fileno())
+                if inf.read(1) or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+                    raise ValueError("source file changed during staging")
+                outf.flush()
+                os.fsync(outf.fileno())
+            dirfd = os.open(STAGING, os.O_RDONLY | os.O_DIRECTORY)
+            try: os.fsync(dirfd)
+            finally: os.close(dirfd)
+        digest = sha256_file(staged)
+        set_job(job, "completed", "File prepared for transfer.", staged_path=staged, sha256=digest, size_bytes=before.st_size)
+        audit("transfer.download_staged", job_id=job["id"], source=path, size_bytes=before.st_size)
+        return {"job_id": job["id"], "filename": os.path.basename(path), "sha256": digest, "size_bytes": before.st_size}
+    except Exception:
+        if created and staged is not None:
+            try: os.unlink(staged)
+            except FileNotFoundError: pass
+        if job is not None:
+            set_job(job, "failed", "File download preparation failed.")
+        raise
+    finally:
+        if fd >= 0: os.close(fd)
+
+
+def action_stage_download(req: dict[str, Any]) -> dict[str, Any]:
+    return _stage_download(req.get("path"))
+
+
+def action_stage_download_batch(req: dict[str, Any]) -> dict[str, Any]:
+    paths = req.get("paths")
+    if not isinstance(paths, list) or not 1 <= len(paths) <= DOWNLOAD_BATCH_MAX_FILES or any(not isinstance(p, str) for p in paths):
+        raise ValueError("choose between 1 and 16 small files for a transfer batch")
+    # Return results in input order; do not make a failure of an item that the
+    # user subsequently skips stop other items. Every staged file is a normal
+    # separately owned download job and has its own checksum.
+    results = []
+    for path in paths:
+        try:
+            results.append({"ok": True, **_stage_download(path, batch=True)})
+        except (OSError, ValueError, RuntimeError) as exc:
+            results.append({"ok": False, "error": str(exc)})
+    return {"items": results}
+
 
 
 def _safe_relative_path(value: Any) -> str:
@@ -1557,6 +1647,25 @@ def action_complete_download(req: dict[str, Any]) -> dict[str, Any]:
     return {"released": True}
 
 
+
+def action_release_download_batch(req: dict[str, Any]) -> dict[str, Any]:
+    ids = req.get("job_ids")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= DOWNLOAD_BATCH_MAX_FILES:
+        raise ValueError("invalid transfer batch release")
+    if any(not isinstance(jid, str) or not re.fullmatch(r"[a-f0-9]{32}", jid) for jid in ids):
+        raise ValueError("invalid download job")
+    for jid in ids:
+        job = load_job(jid)
+        if job.get("kind") != "download" or job.get("batch_transfer") is not True or job.get("status") != "completed":
+            raise ValueError("not a completed batch transfer file")
+    errors = []
+    for jid in dict.fromkeys(ids):
+        try: action_complete_download({"job_id": jid})
+        except (OSError, ValueError, RuntimeError) as exc:
+            errors.append({"job_id": jid, "error": str(exc)})
+    return {"released": not errors, "errors": errors}
+
+
 def action_cleanup(_: dict[str, Any]) -> dict[str, Any]:
     """Automatic housekeeping, with active-job and protected-recovery safeguards."""
     ensure_runtime_dirs()
@@ -1592,6 +1701,8 @@ ACTIONS = {
     "write-text": action_write_text,
     "archive-file": action_archive_file,
     "stage-download": action_stage_download,
+    "stage-download-batch": action_stage_download_batch,
+    "release-download-batch": action_release_download_batch,
     "transfer-destination-info": action_transfer_destination_info,
     "import-upload": action_import_upload,
     "transfer-target-info": action_transfer_target_info,
